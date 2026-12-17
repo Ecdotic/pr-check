@@ -1,0 +1,37 @@
+# .github/workflows/ecdotic.yml
+# Advisory check on every pull request and review, plus a deploy gate after merge.
+name: Ecdotic
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+  pull_request_review:
+    types: [submitted, dismissed, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+
+concurrency:
+  group: ecdotic-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # Read the rules from the base branch, so a pull request can't rewrite its own gate.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: ecdotic/pr-check@v1
+        if: github.event.pull_request.merged != true
+
+      # After merge: fail before deploying unless the deploy files are Allowed.
+      - uses: ecdotic/pr-check@v1
+        if: github.event.pull_request.merged == true
+        with:
+          action: deploy
+          gate: "true"
+      # - run: ./scripts/deploy.sh   # your deploy step, same condition

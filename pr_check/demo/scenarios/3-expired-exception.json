@@ -1,0 +1,5 @@
+{"title": "Production payments config change under an expired exception",
+ "expect": "BLOCK",
+ "author": "jo", "head_sha": "e02b9f4",
+ "files": ["config/production/payments.yml"],
+ "reviews": [{"user": "maya", "state": "APPROVED", "commit": "e02b9f4"}]}

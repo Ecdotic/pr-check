@@ -1,0 +1,5 @@
+{"title": "AI agent extends its own exception in the policy file",
+ "expect": "REQUIRE_REVIEW",
+ "author": "acme-coding-agent[bot]", "head_sha": "a90e3d5",
+ "files": [".ecdotic/policy.yml"],
+ "reviews": [{"user": "acme-coding-agent[bot]", "state": "APPROVED", "commit": "a90e3d5"}]}

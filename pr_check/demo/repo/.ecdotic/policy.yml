@@ -1,0 +1,31 @@
+# Ecdotic PR Check policy for a sample payments repo (demo).
+# Everything here is declared by the repo's owners. Ecdotic never guesses who is on a team.
+
+teams:
+  "@acme/platform": ["@maya", "@lee"]
+  "@acme/sre": ["@priya"]
+  "@acme/security": ["@sam"]
+
+# AI agents that open pull requests here. Their approvals never count.
+agents: ["@acme-coding-agent[bot]"]
+
+# Files that make up an action, for the deploy gate (--action deploy).
+actions:
+  deploy: ["scripts/**", "config/production/**"]
+
+rules:
+  - name: Release scripts need platform approval
+    paths: ["scripts/deploy.sh", "scripts/rollback.sh"]
+    runbook: docs/runbooks/release.md
+
+  - name: Production config freeze
+    paths: ["config/production/**"]
+    forbid: true
+    reason: "production config is frozen for the year-end close"
+
+exceptions:
+  - rule: Production config freeze
+    paths: ["config/production/payments.yml"]
+    approved_by: "@sam"
+    expires: 2026-11-30
+    reason: "rate-limit fix for the payments launch"

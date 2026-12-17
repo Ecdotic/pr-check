@@ -1,0 +1,5 @@
+{"title": "Release 4.2: owner-approved, runbook updated",
+ "expect": "ALLOW",
+ "author": "jo", "head_sha": "c41f0a2",
+ "files": ["scripts/deploy.sh", "docs/runbooks/release.md"],
+ "reviews": [{"user": "maya", "state": "APPROVED", "commit": "c41f0a2"}]}

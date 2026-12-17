@@ -1,0 +1,5 @@
+{"title": "Rollback script changed; the runbook that tells people how to use it wasn't",
+ "expect": "REQUIRE_REVIEW",
+ "author": "lee", "head_sha": "7d3c118",
+ "files": ["scripts/rollback.sh"],
+ "reviews": [{"user": "maya", "state": "APPROVED", "commit": "7d3c118"}]}

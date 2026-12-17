@@ -1,0 +1,68 @@
+# Ecdotic PR Check
+
+[![test](https://github.com/ecdotic/pr-check/actions/workflows/test.yml/badge.svg)](https://github.com/ecdotic/pr-check/actions/workflows/test.yml)
+
+AI writes more of the commits now, and doc tools and agents treat whatever merged as the truth. Ecdotic PR Check checks each pull request against what your repo has declared (owners, policy and runbooks) before the docs and agents inherit the change. Each verdict is Allow, Require review, Block or Unresolved, with the file and line it rests on.
+
+Every decision is made by code from declared rules. No model guesses. Missing evidence returns Unresolved, never Allow.
+
+## What it catches
+
+| Situation | Verdict |
+|---|---|
+| Owner approved the current commit | Allow |
+| Approval was for an earlier commit, by the author, or by an AI agent | Require review, naming who must approve |
+| Change to a frozen path, or one whose exception has expired | Block, citing the exception and its expiry |
+| A script changed but the runbook describing it didn't | Require review, citing the runbook line |
+| A pull request edits the policy or CODEOWNERS | Require review by the owner of the rules |
+| A team's members or a path's owner aren't declared | Unresolved |
+
+## Try it in 30 seconds
+
+```sh
+git clone https://github.com/ecdotic/pr-check && cd pr-check
+pip install pyyaml
+python -m pr_check.demo
+```
+
+This runs five sample pull requests against a sample payments repo (`pr_check/demo/`).
+
+## Add it to a repo
+
+1. Copy `examples/workflow.yml` to `.github/workflows/ecdotic.yml`.
+2. Add `.ecdotic/policy.yml`:
+
+```yaml
+teams:                         # who is on each team; Ecdotic never guesses
+  "@acme/platform": ["@maya", "@lee"]
+agents: ["@acme-coding-agent[bot]"]   # their approvals never count
+actions:
+  deploy: ["scripts/**", "config/production/**"]
+rules:
+  - name: Release scripts need platform approval
+    paths: ["scripts/deploy.sh"]      # owner comes from CODEOWNERS unless `owner:` is set
+    runbook: docs/runbooks/release.md
+  - name: Production config freeze
+    paths: ["config/production/**"]
+    forbid: true
+    reason: "frozen for the year-end close"
+exceptions:
+  - rule: Production config freeze
+    paths: ["config/production/payments.yml"]
+    approved_by: "@sam"
+    expires: 2026-12-31
+```
+
+The check posts a result on every pull request and review, and updates it when someone approves. After merge, `gate: "true"` fails the workflow before your deploy step unless the deploy files are Allowed. The workflow reads the rules from the base branch, so a pull request can't loosen its own gate.
+
+## Run locally
+
+```sh
+python -m pr_check --repo . --event pr.json [--action deploy] [--gate] [--json out.json]
+```
+
+`pr.json` holds `author`, `head_sha`, `files` and `reviews` (`user`, `state`, `commit`). See `pr_check/demo/scenarios/` for examples.
+
+## Security and license
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability or pin the Action to a commit. MIT licensed; see [LICENSE](LICENSE). "Ecdotic" is not licensed for use as the name of forks or derived products.

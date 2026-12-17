@@ -1,0 +1,5 @@
+{"title": "AI agent edits the deploy script; the approval was for an earlier commit",
+ "expect": "REQUIRE_REVIEW",
+ "author": "acme-coding-agent[bot]", "head_sha": "9be771d",
+ "files": ["scripts/deploy.sh", "docs/runbooks/release.md"],
+ "reviews": [{"user": "maya", "state": "APPROVED", "commit": "51aa0c3"}]}

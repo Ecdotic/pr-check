@@ -1,0 +1,2 @@
+rate_limit_per_minute: 1200
+retry_budget: 3

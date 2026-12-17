@@ -1,0 +1,4 @@
+*                    @acme/platform
+/docs/runbooks/      @acme/sre
+/.ecdotic/           @acme/security
+/CODEOWNERS          @acme/security

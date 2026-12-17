@@ -1,0 +1,36 @@
+name: Ecdotic PR Check
+description: Check each pull request against the repo's declared owners, policy and runbooks. Allow, Require review, Block or Unresolved, with the evidence.
+branding:
+  icon: check-circle
+  color: blue
+inputs:
+  token:
+    description: GitHub token that can read pull requests and write checks
+    default: ${{ github.token }}
+  action:
+    description: Check only the files of this declared action (e.g. deploy). Empty checks the whole pull request.
+    default: ""
+  gate:
+    description: "true to fail the step unless the verdict is Allow (use before a deploy)"
+    default: "false"
+  repo:
+    description: Checkout that holds CODEOWNERS and .ecdotic/policy.yml (check out the base branch)
+    default: ${{ github.workspace }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        CHECK_ACTION: ${{ inputs.action }}
+        CHECK_GATE: ${{ inputs.gate }}
+        CHECK_REPO: ${{ inputs.repo }}
+      run: |
+        python -m pip install --quiet 'PyYAML==6.0.2'
+        args=(--github --repo "$CHECK_REPO")
+        if [[ -n "$CHECK_ACTION" ]]; then args+=(--action "$CHECK_ACTION"); fi
+        if [[ "$CHECK_GATE" == "true" ]]; then args+=(--gate); fi
+        cd "$GITHUB_ACTION_PATH" && python -m pr_check "${args[@]}"
