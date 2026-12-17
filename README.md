@@ -17,6 +17,10 @@ Every decision is made by code from declared rules. No model guesses. Missing ev
 | A pull request edits the policy or CODEOWNERS | Require review by the owner of the rules |
 | A team's members or a path's owner aren't declared | Unresolved |
 
+## See it on real pull requests
+
+[ecdotic/pr-check-demo](https://github.com/ecdotic/pr-check-demo/pulls) has five open pull requests with the Action installed: one Allowed, three needing review, one Blocked.
+
 ## Try it in 30 seconds
 
 ```sh
