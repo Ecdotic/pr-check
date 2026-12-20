@@ -29,7 +29,7 @@ runs:
         CHECK_GATE: ${{ inputs.gate }}
         CHECK_REPO: ${{ inputs.repo }}
       run: |
-        python -m pip install --quiet 'PyYAML==6.0.2'
+        python -m pip install --quiet -r "$GITHUB_ACTION_PATH/requirements.txt"
         args=(--github --repo "$CHECK_REPO")
         if [[ -n "$CHECK_ACTION" ]]; then args+=(--action "$CHECK_ACTION"); fi
         if [[ "$CHECK_GATE" == "true" ]]; then args+=(--gate); fi

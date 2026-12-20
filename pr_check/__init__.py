@@ -1,7 +1,7 @@
 """Ecdotic PR Check: decide whether a pull request is authorized, from declared rules only.
 
 Inputs are the repo's own declarations (CODEOWNERS, .ecdotic/policy.yml, runbooks) and the
-pull request (author, changed files, reviews). Every decision is made in code. Nothing is
+pull request (author, changed files, reviews). Without a policy file, CODEOWNERS alone is the rules. Every decision is made in code. Nothing is
 inferred: an owner, team or approval that isn't declared or recorded makes the result
 UNRESOLVED, never ALLOW. How often something happened before never authorizes it.
 """
@@ -9,9 +9,14 @@ UNRESOLVED, never ALLOW. How often something happened before never authorizes it
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+import io
+import os
+import subprocess
+import time
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 import yaml
 
@@ -36,6 +41,10 @@ class Result:
     findings: list[Finding]
     author: str
     author_is_agent: bool
+    # Not part of the JSON output: the text of each rules file as evaluated, and what each
+    # evidence label refers to ({label: {(path, line or None), ...}}), for evidence links.
+    sources: dict = field(default_factory=dict, repr=False)
+    citations: dict = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict:
         return {"verdict": self.verdict, "author": self.author,
@@ -57,7 +66,11 @@ def handle(name: str) -> str:
 
 
 def matches(path: str, pattern: str) -> bool:
-    """Gitignore-style subset: *, ?, **; a leading / anchors; a bare name matches at any depth."""
+    """Gitignore-style subset: *, ?, **; a leading / anchors; a bare name matches at any depth.
+
+    As in CODEOWNERS, a pattern whose last part has no wildcard also owns everything under it
+    (`docs/api` owns `docs/api/x/y.md`), while `docs/*` owns only the files directly in docs/.
+    """
     pat = pattern.strip()
     if pat.endswith("/"):
         pat += "**"
@@ -73,6 +86,8 @@ def matches(path: str, pattern: str) -> bool:
         regex += re.escape(part).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
         if not last:
             regex += "/"
+    if not any(ch in parts[-1] for ch in "*?"):
+        regex += "(?:/.*)?"  # a directory owns its contents
     return re.fullmatch(regex, path) is not None
 
 
@@ -83,44 +98,121 @@ def _line_of(text: str, needle: str) -> int | None:
     return None
 
 
+def _plain_key(node) -> bool:
+    """A key that is just a string: not a merge key (<< or !!merge), not otherwise tagged."""
+    return isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:str" and node.value != "<<"
+
+
+def _marks(node) -> dict:
+    """Line of each key in the rules: and exceptions: entries, where the YAML is unambiguous.
+
+    Used only to confirm a citation before linking it. Anything that can move a value away from
+    where it is written (aliases, merge keys, a section given twice) leaves no mark for that part.
+    """
+    out: dict = {}
+    if not isinstance(node, yaml.MappingNode):
+        return out
+    seen: dict[int, int] = {}
+
+    def walk(n):
+        seen[id(n)] = seen.get(id(n), 0) + 1
+        if seen[id(n)] > 1:
+            return  # an alias: the same node appears again
+        if isinstance(n, yaml.MappingNode):
+            for k, v in n.value:
+                walk(k)
+                walk(v)
+        elif isinstance(n, yaml.SequenceNode):
+            for v in n.value:
+                walk(v)
+
+    walk(node)
+    if not all(_plain_key(k) for k, _ in node.value):
+        return out  # a merge (<< or !!merge) or other tagged key at the top level
+    keys = [k.value for k, _ in node.value]
+    for key, value in node.value:
+        if key.value not in ("rules", "exceptions") or keys.count(key.value) != 1:
+            continue
+        if not isinstance(value, yaml.SequenceNode) or seen[id(value)] != 1:
+            continue
+        for i, item in enumerate(value.value):
+            if not isinstance(item, yaml.MappingNode) or seen[id(item)] != 1:
+                continue
+            if not all(_plain_key(k) for k, _ in item.value):
+                continue  # a merge (<< or !!merge) or other tagged key in this entry
+            names = [k.value for k, _ in item.value]
+            for k, v in item.value:
+                if seen[id(k)] == 1 and seen[id(v)] == 1 and names.count(k.value) == 1:
+                    out[(key.value, i, k.value)] = k.start_mark.line + 1
+    return out
+
+
 @dataclass
 class Repo:
     root: Path
     policy: dict
     policy_text: str
     codeowners: list[tuple[str, list[str], str]]  # (pattern, owners, "file:line")
+    sources: dict = field(default_factory=dict)  # path -> text as read
+    marks: dict = field(default_factory=dict)  # (section, index, key) -> line in the policy file
+    citations: dict = field(default_factory=dict)  # label -> {(path, line or None)}
+    implicit: bool = False  # no rules declared: CODEOWNERS alone is the rules
+
+    def cite(self, path: str, line: int | None = None, confirmed: bool = True) -> str:
+        """An evidence label, recorded with the exact file and line it names. A label that isn't
+        confirmed is recorded without a line, so it is never linked."""
+        label = f"{path}:{line}" if line else path
+        self.citations.setdefault(label, set()).add((path, line if confirmed else None))
+        return label
 
     @classmethod
     def load(cls, root: str | Path) -> "Repo":
         root = Path(root)
         policy_file = root / POLICY
-        if not policy_file.is_file():
-            raise PolicyError(f"no {POLICY} in the repository")
-        text = policy_file.read_text()
-        policy = yaml.safe_load(text) or {}
-        if not isinstance(policy, dict):
-            raise PolicyError(f"{POLICY} must be a mapping")
-        unknown = set(policy) - {"teams", "agents", "actions", "rules", "exceptions"}
-        if unknown:
-            raise PolicyError(f"unknown policy keys: {sorted(unknown)}")
-        rows = []
+        if policy_file.is_file():
+            text = policy_file.read_text()
+            policy = yaml.safe_load(text) or {}
+            if not isinstance(policy, dict):
+                raise PolicyError(f"{POLICY} must be a mapping")
+            unknown = set(policy) - {"teams", "agents", "actions", "rules", "exceptions"}
+            if unknown:
+                raise PolicyError(f"unknown policy keys: {sorted(unknown)}")
+            # No rules declared: CODEOWNERS stays the rules; teams: and agents: still apply.
+            repo = cls(root, policy, text, [], implicit="rules" not in policy)
+            repo.sources[POLICY] = text
+            repo.marks = _marks(yaml.compose(text, Loader=yaml.SafeLoader))
+        else:
+            repo = cls(root, {}, "", [], implicit=True)
         for name in CODEOWNERS_PATHS:
             f = root / name
             if f.is_file():
-                for n, line in enumerate(f.read_text().splitlines(), 1):
+                owners_text = f.read_text()
+                repo.sources[name] = owners_text
+                for n, line in enumerate(owners_text.splitlines(), 1):
                     parts = line.split("#", 1)[0].split()
                     if parts:
-                        rows.append((parts[0], parts[1:], f"{name}:{n}"))
+                        repo.codeowners.append((parts[0], parts[1:], repo.cite(name, n)))
                 break
-        return cls(root, policy, text, rows)
+        if repo.implicit and not repo.owners_file:
+            raise PolicyError(f"no CODEOWNERS file and no rules: in {POLICY}; add either one "
+                              "to declare who must approve which files")
+        return repo
 
-    def where(self, *needles: str) -> str:
-        """policy.yml:line of the first line containing every needle (quotes ignored)."""
+    @property
+    def owners_file(self) -> str | None:
+        return next((n for n in CODEOWNERS_PATHS if n in self.sources), None)
+
+    def where(self, mark: tuple[str, int, str], *needles: str) -> str:
+        """policy.yml:line of the first line containing every needle (quotes ignored).
+
+        The label is unchanged from earlier releases. It is linkable only if that line is where the
+        YAML parser placed `mark` (section, index, key), i.e. the cited line is the entry that applied.
+        """
         for n, line in enumerate(self.policy_text.splitlines(), 1):
             bare = line.replace('"', "").replace("'", "")
             if all(x in bare for x in needles):
-                return f"{POLICY}:{n}"
-        return POLICY
+                return self.cite(POLICY, n, confirmed=self.marks.get(mark) == n)
+        return self.cite(POLICY)
 
     def policy_owner(self) -> str:
         hit = self.codeowner(POLICY)
@@ -150,14 +242,16 @@ class Repo:
 def approvals(event: dict, agents: set[str]) -> tuple[set[str], dict[str, str]]:
     """Valid approvers, plus a note for each approval that doesn't count and why.
 
-    An approval counts only if it is the reviewer's latest review, it approves the PR's current
-    head commit, and the reviewer is neither the author nor a declared agent.
+    An approval counts only if it is the reviewer's latest deciding review, it approves the PR's
+    current head commit, and the reviewer is neither the author nor a declared agent. As on GitHub,
+    a comment-only or pending review doesn't replace an earlier approval or change request.
     """
     author = handle(event["author"])
     head = event.get("head_sha")
     latest: dict[str, dict] = {}
-    for review in event.get("reviews", []):
-        latest[handle(review["user"])] = review  # reviews arrive oldest first
+    for review in event.get("reviews", []):  # reviews arrive oldest first
+        if str(review.get("state", "")).upper() not in ("COMMENTED", "PENDING"):
+            latest[handle(review["user"])] = review
     valid, ignored = set(), {}
     for user, review in latest.items():
         if review.get("state", "").upper() != "APPROVED":
@@ -181,7 +275,9 @@ def evaluate(root: str | Path, event: dict, *, action: str | None = None,
     author = str(event.get("author", "unknown"))
     try:
         repo = Repo.load(root)
-        return _evaluate(repo, event, action, today or date.today())
+        result = _evaluate(repo, event, action, today or date.today())
+        result.sources, result.citations = repo.sources, repo.citations
+        return result
     except (PolicyError, KeyError, TypeError, ValueError, yaml.YAMLError, OSError) as exc:
         f = Finding("UNRESOLVED", "-", "Evidence", POLICY, "repo owner", f"can't evaluate: {exc}")
         return Result("UNRESOLVED", [f], author, False)
@@ -212,6 +308,24 @@ def _owner_check(repo, path, rule, owners, where, valid, ignored, out):
     out.append(Finding("REQUIRE_REVIEW", path, rule, where, _need(owners), why))
 
 
+def _one_per_team(findings: list[Finding]) -> list[Finding]:
+    """Collapse the findings for one undeclared team into a single row that says how to fix it."""
+    out, rows = [], {}
+    for f in findings:
+        if f.verdict == "UNRESOLVED" and f.why.startswith(f"members of {f.needs} aren't declared"):
+            rows.setdefault(f.needs, []).append(f)
+        else:
+            out.append(f)
+    for team, fs in rows.items():
+        paths = sorted({f.path for f in fs})
+        where = paths[0] if len(paths) == 1 else f"{paths[0]} (+{len(paths) - 1} more, {len(paths)} files)"
+        rules = sorted({f.rule for f in fs})
+        out.append(Finding("UNRESOLVED", where, "; ".join(rules), fs[0].evidence, team,
+                           f"members of {team} aren't declared, so no approval can be verified; "
+                           f"list them under teams: in {POLICY}"))
+    return out
+
+
 def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Result:
     policy = repo.policy
     files = event["files"]
@@ -221,6 +335,9 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Resul
         raise PolicyError("the pull request's review record is missing")
     agents = {handle(a) for a in policy.get("agents") or []}
     author = handle(event["author"])
+    if repo.implicit:  # nobody declared the agents: no GitHub App account's approval counts
+        agents |= {handle(r["user"]) for r in event["reviews"] if handle(r["user"]).endswith("[bot]")}
+        agents |= {author} if author.endswith("[bot]") else set()
     valid, ignored = approvals(event, agents)
 
     paths = sorted(set(files))
@@ -241,41 +358,47 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Resul
             if hit:
                 _owner_check(repo, path, "Changes to the rules", hit[0], hit[1], valid, ignored, out)
             else:
-                out.append(Finding("UNRESOLVED", path, "Changes to the rules", "CODEOWNERS", "repo owner",
+                out.append(Finding("UNRESOLVED", path, "Changes to the rules", repo.cite("CODEOWNERS"), "repo owner",
                                    f"{path} has no declared owner in CODEOWNERS"))
             continue
 
-        for rule in rules:
+        if repo.implicit:  # CODEOWNERS alone: each owned file needs its owner's approval
+            hit = repo.codeowner(path)
+            if hit:
+                _owner_check(repo, path, "Code owner approval", hit[0], hit[1], valid, ignored, out)
+            continue
+
+        for r, rule in enumerate(rules):
             name = rule.get("name")
             globs = rule.get("paths")
             if not name or not isinstance(globs, list):
                 raise PolicyError("every rule needs a name and a paths: list")
             if not any(matches(path, g) for g in globs):
                 continue
-            where = repo.where("name:", name)
+            where = repo.where(("rules", r, "name"), "name:", name)
 
             if rule.get("forbid"):
                 live = expired = None
-                for exc in exceptions:
+                for e, exc in enumerate(exceptions):
                     if exc.get("rule") != name or not any(matches(path, g) for g in exc.get("paths", [])):
                         continue
                     until = date.fromisoformat(str(exc["expires"]))
                     if until >= today:
-                        live = (exc, until)
+                        live = (exc, until, e)
                     else:
-                        expired = (exc, until)
+                        expired = (exc, until, e)
                 if live:
-                    exc, until = live
+                    exc, until, e = live
                     out.append(Finding("ALLOW", path, f"{name} (sanctioned exception)",
-                                       repo.where("approved_by:", exc["approved_by"]), "-",
+                                       repo.where(("exceptions", e, "approved_by"), "approved_by:", exc["approved_by"]), "-",
                                        f"exception approved by {handle(exc['approved_by'])}, valid until {until}"))
                 else:
                     why = rule.get("reason") or "policy forbids changes here"
                     evidence = where
                     if expired:
-                        exc, until = expired
+                        exc, until, e = expired
                         why += f"; the exception approved by {handle(exc['approved_by'])} expired on {until}"
-                        evidence = repo.where("approved_by:", exc["approved_by"])
+                        evidence = repo.where(("exceptions", e, "approved_by"), "approved_by:", exc["approved_by"])
                     out.append(Finding("BLOCK", path, name, evidence, repo.policy_owner(), why))
                 continue
 
@@ -294,23 +417,190 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Resul
                 doc = (repo.root / runbook).resolve()
                 if not doc.is_relative_to(repo.root.resolve()):
                     raise PolicyError(f"runbook path {runbook!r} is outside the repository")
-                text = doc.read_text() if doc.is_file() else ""
+                if runbook in repo.sources:  # read once: every finding rests on the same text
+                    text = repo.sources[runbook]
+                elif doc.is_file():
+                    text = repo.sources[runbook] = doc.read_text()
+                else:
+                    text = ""
                 line = _line_of(text, path) or _line_of(text, Path(path).name)
                 if not line:
-                    out.append(Finding("UNRESOLVED", path, f"{name}: runbook", runbook, "runbook owner",
+                    out.append(Finding("UNRESOLVED", path, f"{name}: runbook", repo.cite(runbook), "runbook owner",
                                        f"{runbook} is declared for this path but doesn't describe it"))
                 elif runbook not in files:
                     hit = repo.codeowner(runbook)
-                    out.append(Finding("REQUIRE_REVIEW", path, f"{name}: runbook drift", f"{runbook}:{line}",
+                    out.append(Finding("REQUIRE_REVIEW", path, f"{name}: runbook drift", repo.cite(runbook, line),
                                        _need(hit[0]) if hit else "runbook owner",
                                        f"{runbook} describes {path} but wasn't updated; update it or have "
                                        "its owner confirm it still holds, before people and agents follow it"))
 
-    if not out:
+    if not out and repo.implicit:
+        out.append(Finding("ALLOW", "-", "-", repo.cite(repo.owners_file), "-",
+                           f"no changed file has an owner in {repo.owners_file}"))
+    elif not out:
         note = f"no changed file is part of the {action!r} action" if action else "no declared rule covers these files"
-        out.append(Finding("ALLOW", "-", "-", POLICY, "-", note))
+        out.append(Finding("ALLOW", "-", "-", repo.cite(POLICY), "-", note))
+    out = _one_per_team(out)
     verdict = max((f.verdict for f in out), key=VERDICTS.index)
     return Result(verdict, out, author, author in agents)
+
+
+# ---------- evidence links ----------
+
+_SCP = re.compile(r"git@([\w.-]+):([\w.-]+)/([\w.-]+?)(?:\.git)?/?")
+_NAME = re.compile(r"[\w.-]+")
+_BUDGET = 20.0  # seconds for all git calls behind one summary's links
+
+
+def _git(root: Path, *args: str, deadline: float | None = None) -> bytes | None:
+    timeout = 10.0 if deadline is None else min(10.0, deadline - time.monotonic())
+    if timeout <= 0:
+        return None
+    try:
+        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=timeout,
+                              env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_LITERAL_PATHSPECS": "1"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _line(out: bytes | None) -> str | None:
+    try:
+        return out.decode("utf-8").strip() if out is not None else None
+    except UnicodeDecodeError:
+        return None
+
+
+def _repository(remote: str | None, server: str) -> tuple[str, str] | None:
+    """(owner, repo) if `remote` is a repository on `server`; anything unusual returns None."""
+    if not remote:
+        return None
+    try:
+        want = urlsplit(server)
+        want_port = want.port or 443
+    except ValueError:
+        return None
+    if want.scheme != "https" or not want.hostname or want.query or want.fragment or "@" in want.netloc:
+        return None
+    prefix = [p for p in want.path.split("/") if p]  # GitHub Enterprise may serve under a path
+    m = _SCP.fullmatch(remote)
+    if m:
+        host, parts = m[1], [*prefix, m[2], m[3]]  # SSH paths never carry the web path prefix
+    else:
+        try:
+            u = urlsplit(remote)
+            port = u.port
+        except ValueError:
+            return None
+        if u.scheme not in ("https", "ssh") or u.query or u.fragment or not u.hostname:
+            return None
+        if u.scheme == "https" and (port or 443) != want_port:
+            return None
+        host = u.hostname
+        parts = [p for p in u.path.split("/") if p]
+        if u.scheme == "ssh":
+            parts = [*prefix, *parts]
+        if parts:
+            parts[-1] = parts[-1].removesuffix(".git")
+    if host.lower() != want.hostname.lower() or parts[:len(prefix)] != prefix or len(parts) != len(prefix) + 2:
+        return None
+    owner, name = parts[len(prefix):]
+    if not (_NAME.fullmatch(owner) and _NAME.fullmatch(name)) or {owner, name} & {".", ".."}:
+        return None
+    return owner, name
+
+
+def _github_lines(blob: bytes) -> int:
+    """Lines as GitHub numbers them: LF only. A file with other line breaks (bare CR, U+2028, form
+    feed...) is numbered differently by Python, so it gets no links rather than wrong anchors."""
+    return blob.count(b"\n") + (1 if blob and not blob.endswith(b"\n") else 0)
+
+
+def _as_read(blob: bytes) -> str | None:
+    """Decode committed bytes the way Path.read_text decoded the checkout's file."""
+    try:
+        return io.TextIOWrapper(io.BytesIO(blob)).read()
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+@dataclass
+class Snapshot:
+    """Where the rules come from, captured before they are read."""
+    root: Path
+    sha: str
+    owner: str
+    name: str
+    prefix: Path  # the checkout's place inside the git repository
+    web: str  # server URL
+    deadline: float
+
+
+def snapshot(root: str | Path, server: str = "https://github.com") -> Snapshot | None:
+    """The checkout's commit and repository, taken before the rules are read, so links name the
+    evaluated revision. None when either can't be established; then every citation is plain text.
+    One time budget covers this and the later link verification."""
+    deadline = time.monotonic() + _BUDGET
+    try:
+        root = Path(root).resolve()
+    except (OSError, RuntimeError):  # e.g. a symlink loop
+        return None
+    sha = _line(_git(root, "rev-parse", "--verify", "HEAD^{commit}", deadline=deadline))
+    if not (sha and re.fullmatch(r"[0-9a-f]{40}", sha)):
+        return None  # SHA-256 repositories and anything unexpected
+    repo = _repository(_line(_git(root, "remote", "get-url", "origin", deadline=deadline)), server)
+    top = _line(_git(root, "rev-parse", "--show-toplevel", deadline=deadline))
+    if not (repo and top):
+        return None
+    try:
+        prefix = root.relative_to(Path(top).resolve())
+    except ValueError:
+        return None
+    return Snapshot(root, sha, repo[0], repo[1], prefix, server.rstrip("/"), deadline)
+
+
+def source_links(result: Result, snap: Snapshot | None) -> dict[str, str]:
+    """Permalink for each displayed evidence label whose source revision is established.
+
+    A label is linked only if it names exactly one file and line, that file was read by the
+    evaluation, the line exists, and the text evaluated equals the file at the snapshot's commit,
+    read from git's object store (so pathspecs, index flags, replacement objects and later checkout
+    changes can't vouch for other contents). Everything else renders as plain text. This does not
+    prove the commit exists on GitHub: in the recommended Actions checkout of the base commit it
+    does; a local checkout with unpushed commits can yield links that don't open.
+    """
+    if snap is None:
+        return {}
+    verified: dict[str, int | None] = {}  # path -> line count if its text matches the commit
+    out = {}
+    for label in sorted({f.evidence for f in result.findings}):
+        if time.monotonic() >= snap.deadline:
+            break
+        targets = result.citations.get(label, ())
+        if len(targets) != 1:
+            continue  # unrecorded, or the same label names different things: don't guess
+        (path, line), = targets
+        text = result.sources.get(path)
+        if not line or text is None or Path(path).is_absolute() or ".." in Path(path).parts:
+            continue
+        rel = (snap.prefix / path).as_posix()
+        if path not in verified:
+            entry = _git(snap.root, "ls-tree", "--full-tree", "-z", snap.sha, "--", rel, deadline=snap.deadline)
+            regular = bool(entry) and entry.split(b" ", 1)[0] in (b"100644", b"100755") \
+                and entry.rstrip(b"\0").split(b"\t", 1)[-1] == rel.encode()
+            blob = _git(snap.root, "cat-file", "blob", f"{snap.sha}:{rel}", deadline=snap.deadline) if regular else None
+            verified[path] = None
+            if blob is not None and _as_read(blob) == text and len(text.splitlines()) == _github_lines(blob):
+                verified[path] = len(text.splitlines())
+        if verified[path] and line <= verified[path]:
+            out[label] = f"{snap.web}/{snap.owner}/{snap.name}/blob/{snap.sha}/{quote(rel)}#L{line}"
+    return out
+
+
+def _evidence(value: str, links: dict[str, str]) -> str:
+    """The path:line label, linked to the exact line when the file's revision is known."""
+    url = links.get(value)
+    return f"[{_code(value)}]({url})" if url else _code(value)
 
 
 # ---------- output ----------
@@ -336,15 +626,16 @@ def _text(value: str) -> str:
 
 
 def _code(value: str) -> str:
-    return "`" + str(value).replace("`", "'").replace("\n", " ").replace("|", "\\|") + "`"
+    return "`" + str(value).replace("`", "'").replace("\r", " ").replace("\n", " ").replace("|", "\\|") + "`"
 
 
-def markdown(result: Result) -> str:
+def markdown(result: Result, links: dict[str, str] | None = None) -> str:
+    links = links or {}
     lines = [f"## {ICON[result.verdict]} Ecdotic PR Check: {LABEL[result.verdict]}", "",
              f"Author: {_code(_who(result))}", "",
              "| | File | Rule | Evidence | Needs | Why |", "|---|---|---|---|---|---|"]
     for f in _ordered(result):
-        cells = [ICON[f.verdict], _code(f.path), _text(f.rule), _code(f.evidence), _text(f.needs), _text(f.why)]
+        cells = [ICON[f.verdict], _code(f.path), _text(f.rule), _evidence(f.evidence, links), _text(f.needs), _text(f.why)]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
 

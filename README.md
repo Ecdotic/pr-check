@@ -2,7 +2,7 @@
 
 [![test](https://github.com/ecdotic/pr-check/actions/workflows/test.yml/badge.svg)](https://github.com/ecdotic/pr-check/actions/workflows/test.yml)
 
-AI writes more of the commits now, and doc tools and agents treat whatever merged as the truth. Ecdotic PR Check checks each pull request against what your repo has declared (owners, policy and runbooks) before the docs and agents inherit the change. Each verdict is Allow, Require review, Block or Unresolved, with the file and line it rests on.
+AI writes more of the commits now, and doc tools and agents treat whatever merged as the truth. Ecdotic PR Check checks each pull request against what your repo has declared (owners, policy and runbooks) before the docs and agents inherit the change. Each verdict is Allow, Require review, Block or Unresolved, with the file and line it rests on. In the recommended workflow, each cited line links to the base commit the rules were read from.
 
 Every decision is made by code from declared rules. No model guesses. Missing evidence returns Unresolved, never Allow.
 
@@ -34,7 +34,15 @@ This runs five sample pull requests against a sample payments repo (`pr_check/de
 ## Add it to a repo
 
 1. Copy `examples/workflow.yml` to `.github/workflows/ecdotic.yml`.
-2. Add `.ecdotic/policy.yml`:
+2. That's enough if the repo has a CODEOWNERS file: each file it lists needs an approval from its owner on the current commit, from someone other than the author and not from a bot. If an owner is a team, list its members once, since a workflow token can't read team membership:
+
+```yaml
+# .ecdotic/policy.yml
+teams:
+  "@acme/platform": ["@maya", "@lee"]
+```
+
+3. For freezes, exceptions, runbooks, AI agents and a deploy gate, write the full `.ecdotic/policy.yml`. With a policy file, owner checks apply to the paths its rules cover:
 
 ```yaml
 teams:                         # who is on each team; Ecdotic never guesses

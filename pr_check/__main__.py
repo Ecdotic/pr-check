@@ -8,7 +8,7 @@ import os
 import sys
 from datetime import date
 
-from pr_check import LABEL, Finding, PolicyError, Result, evaluate, markdown, plain
+from pr_check import LABEL, Finding, PolicyError, Result, evaluate, markdown, plain, snapshot, source_links
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,6 +27,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("give --event FILE or --github")
 
     pr = None
+    snap = None
     try:
         if args.github:
             from pr_check.github import PullRequest
@@ -36,12 +37,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             with open(args.event) as f:
                 event = json.load(f)
+        # Just before the rules are read, so links name the evaluated commit and repository and
+        # slow GitHub API calls above don't use up the link budget.
+        snap = snapshot(args.repo, os.environ.get("GITHUB_SERVER_URL", "https://github.com"))
         result = evaluate(args.repo, event, action=args.action, today=args.today)
     except (OSError, KeyError, ValueError, PolicyError) as exc:  # never fall through to ALLOW
         result = Result("UNRESOLVED", [Finding("UNRESOLVED", "-", "Evidence", "-", "repo owner",
                                                f"can't read the pull request: {exc}")], "unknown", False)
 
-    md = markdown(result)
+    links = source_links(result, snap)
+    md = markdown(result, links)
     print(plain(result))
     if args.json_out:
         with open(args.json_out, "w") as f:
