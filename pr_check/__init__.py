@@ -172,46 +172,88 @@ def _codeowners_line(line: str) -> tuple[str, list[str]] | None:
 def _globs(value, what: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(g, str) for g in value):
         raise PolicyError(f"{what} must be a list of path patterns")
+    if any(g != g.strip() for g in value):
+        raise PolicyError(f"{what} has a pattern with leading or trailing spaces")
+    return value
+
+
+_RULE_KEYS = {"name", "paths", "owner", "runbook", "forbid", "reason"}
+_EXCEPTION_KEYS = {"rule", "paths", "approved_by", "expires", "reason"}
+
+
+def _no_duplicate_keys(node) -> None:
+    """YAML keeps the last of two equal keys, which could silently drop a freeze; refuse instead."""
+    if isinstance(node, yaml.MappingNode):
+        keys = [k.value for k, _ in node.value if isinstance(k, yaml.ScalarNode)]
+        if len(keys) != len(set(keys)):
+            raise PolicyError(f"a key appears twice in the same section of {POLICY}")
+        for k, v in node.value:
+            _no_duplicate_keys(v)
+    elif isinstance(node, yaml.SequenceNode):
+        for v in node.value:
+            _no_duplicate_keys(v)
+
+
+def _section(policy: dict, key: str, kind: type):
+    value = policy.get(key)
+    if value is None:
+        return kind()
+    if not isinstance(value, kind):
+        raise PolicyError(f"{key}: must be a {'mapping' if kind is dict else 'list'}")
     return value
 
 
 def _validate(policy: dict, node) -> None:
-    """Reject any malformed part of the policy before it is used, so nothing is silently skipped."""
-    keys = [k.value for k, _ in node.value] if isinstance(node, yaml.MappingNode) else []
-    if len(keys) != len(set(keys)):
-        raise PolicyError(f"a section appears twice in {POLICY}")
-    for team, people in (policy.get("teams") or {}).items() if isinstance(policy.get("teams") or {}, dict) else [(0, 0)]:
+    """Reject any malformed or ambiguous part of the policy before it is used, so nothing is
+    silently skipped or overridden. Only the documented shape is accepted."""
+    _no_duplicate_keys(node)
+    teams = _section(policy, "teams", dict)
+    names = [handle(t) for t in teams]
+    if len(names) != len(set(names)):
+        raise PolicyError("the same team is declared twice under teams:")
+    for people in teams.values():
         if not isinstance(people, list):
             raise PolicyError("teams: must map each team to a list of people")
-        handle(team), [handle(p) for p in people]
-    agents = policy.get("agents") or []
-    if not isinstance(agents, list):
-        raise PolicyError("agents: must be a list")
-    [handle(a) for a in agents]
-    actions = policy.get("actions") or {}
-    if not isinstance(actions, dict):
-        raise PolicyError("actions: must map each action to a list of path patterns")
-    for name, globs in actions.items():
+        [handle(p) for p in people]
+    [handle(a) for a in _section(policy, "agents", list)]
+    for name, globs in _section(policy, "actions", dict).items():
+        if not isinstance(name, str):
+            raise PolicyError("actions: names must be text")
         [matches("x", g) for g in _globs(globs, f"actions: {name}")]
     if "rules" in policy:
         rules = policy["rules"]
         if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
             raise PolicyError("rules: must be a list of rules")
+        seen = set()
         for rule in rules:
-            if not isinstance(rule.get("name"), str) or not rule["name"]:
+            if set(rule) - _RULE_KEYS:
+                raise PolicyError(f"unknown rule keys: {sorted(map(str, set(rule) - _RULE_KEYS))}")
+            if not isinstance(rule.get("name"), str) or not rule["name"].strip():
                 raise PolicyError("every rule needs a name and a paths: list")
+            if rule["name"] in seen:
+                raise PolicyError(f"two rules are named {rule['name']!r}")
+            seen.add(rule["name"])
             [matches("x", g) for g in _globs(rule.get("paths"), f"rule {rule['name']!r} paths:")]
             if rule.get("owner") is not None:
                 handle(rule["owner"])
-    exceptions = policy.get("exceptions") or []
-    if not isinstance(exceptions, list) or not all(isinstance(e, dict) for e in exceptions):
+            if "runbook" in rule and not isinstance(rule["runbook"], str):
+                raise PolicyError(f"rule {rule['name']!r} runbook: must be a path")
+            if "forbid" in rule and not isinstance(rule["forbid"], bool):
+                raise PolicyError(f"rule {rule['name']!r} forbid: must be true or false")
+    exceptions = _section(policy, "exceptions", list)
+    if not all(isinstance(e, dict) for e in exceptions):
         raise PolicyError("exceptions: must be a list of exceptions")
     for exc in exceptions:
+        if set(exc) - _EXCEPTION_KEYS:
+            raise PolicyError(f"unknown exception keys: {sorted(map(str, set(exc) - _EXCEPTION_KEYS))}")
         if not isinstance(exc.get("rule"), str):
             raise PolicyError("every exception needs the rule: it applies to")
         [matches("x", g, dirs=False) for g in _globs(exc.get("paths"), "an exception's paths:")]
         handle(exc.get("approved_by"))
-        date.fromisoformat(str(exc.get("expires")))
+        expires = exc.get("expires")
+        if not isinstance(expires, (date, str)):
+            raise PolicyError("an exception's expires: must be a date (YYYY-MM-DD)")
+        date.fromisoformat(str(expires))
 
 
 @dataclass
@@ -238,7 +280,8 @@ class Repo:
         policy_file = root / POLICY
         if policy_file.is_file():
             text = policy_file.read_text()
-            policy = yaml.safe_load(text) or {}
+            policy = yaml.safe_load(text)
+            policy = {} if policy is None else policy
             if not isinstance(policy, dict):
                 raise PolicyError(f"{POLICY} must be a mapping")
             unknown = set(policy) - {"teams", "agents", "actions", "rules", "exceptions"}
@@ -308,7 +351,7 @@ class Repo:
 # ---------- approvals ----------
 
 def _sha(value) -> bool:
-    return isinstance(value, str) and bool(value) and value == value.strip()
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{7,64}", value) is not None
 
 
 def approvals(event: dict, agents: set[str]) -> tuple[set[str], dict[str, str]]:
@@ -424,8 +467,12 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date, merged: 
     files = event["files"]
     if not isinstance(files, list) or not files:
         raise PolicyError("the pull request's changed files are missing")
-    if "reviews" not in event:
+    if not all(isinstance(f, str) and f for f in files):
+        raise PolicyError("the pull request's changed files include an invalid name")
+    if not isinstance(event.get("reviews"), list) or not all(isinstance(r, dict) for r in event["reviews"]):
         raise PolicyError("the pull request's review record is missing")
+    if "merged" in event and not isinstance(event["merged"], bool):
+        raise PolicyError("the pull request's merged state is malformed")
     agents = {handle(a) for a in policy.get("agents") or []}
     author = handle(event["author"])
     if repo.implicit:  # nobody declared the agents: no GitHub App account's approval counts

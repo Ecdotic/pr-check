@@ -16,8 +16,8 @@ SCENARIOS = sorted((DEMO / "scenarios").glob("*.json"))
 
 
 def pr(**kw):
-    base = {"author": "jo", "head_sha": "h1", "files": ["scripts/deploy.sh", "docs/runbooks/release.md"],
-            "reviews": [{"user": "maya", "state": "APPROVED", "commit": "h1"}]}
+    base = {"author": "jo", "head_sha": "a1b2c3d", "files": ["scripts/deploy.sh", "docs/runbooks/release.md"],
+            "reviews": [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}]}
     base.update(kw)
     return base
 
@@ -43,25 +43,25 @@ def test_owner_approval_on_current_commit_allows(repo):
 
 
 def test_stale_approval_does_not_count(repo):
-    result = run(repo, pr(reviews=[{"user": "maya", "state": "APPROVED", "commit": "old"}]))
+    result = run(repo, pr(reviews=[{"user": "maya", "state": "APPROVED", "commit": "0dd0dd0"}]))
     assert result.verdict == "REQUIRE_REVIEW"
     assert "earlier commit" in result.findings[0].why
 
 
 def test_latest_review_wins(repo):
-    reviews = [{"user": "maya", "state": "APPROVED", "commit": "h1"},
-               {"user": "maya", "state": "CHANGES_REQUESTED", "commit": "h1"}]
+    reviews = [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"},
+               {"user": "maya", "state": "CHANGES_REQUESTED", "commit": "a1b2c3d"}]
     assert run(repo, pr(reviews=reviews)).verdict == "REQUIRE_REVIEW"
 
 
 def test_a_comment_after_an_approval_keeps_the_approval(repo):
     # On GitHub a comment-only review doesn't replace an approval; a dismissal or change request does.
-    reviews = [{"user": "maya", "state": "APPROVED", "commit": "h1"},
-               {"user": "maya", "state": "COMMENTED", "commit": "h1"},
-               {"user": "maya", "state": "PENDING", "commit": "h1"}]
+    reviews = [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"},
+               {"user": "maya", "state": "COMMENTED", "commit": "a1b2c3d"},
+               {"user": "maya", "state": "PENDING", "commit": "a1b2c3d"}]
     assert run(repo, pr(reviews=reviews)).verdict == "ALLOW"
-    dismissed = [{"user": "maya", "state": "DISMISSED", "commit": "h1"},
-                 {"user": "maya", "state": "COMMENTED", "commit": "h1"}]
+    dismissed = [{"user": "maya", "state": "DISMISSED", "commit": "a1b2c3d"},
+                 {"user": "maya", "state": "COMMENTED", "commit": "a1b2c3d"}]
     assert run(repo, pr(reviews=dismissed)).verdict == "REQUIRE_REVIEW"
 
 
@@ -69,7 +69,7 @@ def test_author_and_agent_approvals_never_count(repo):
     agent = "acme-coding-agent[bot]"
     own = run(repo, pr(author="maya"))
     assert own.verdict == "REQUIRE_REVIEW"
-    by_agent = run(repo, pr(reviews=[{"user": agent, "state": "APPROVED", "commit": "h1"}]))
+    by_agent = run(repo, pr(reviews=[{"user": agent, "state": "APPROVED", "commit": "a1b2c3d"}]))
     assert by_agent.verdict == "REQUIRE_REVIEW"
     assert "declared agent" in by_agent.findings[0].why
 
@@ -115,7 +115,7 @@ def test_policy_changes_need_policy_owner(repo):
     result = run(repo, pr(files=[".ecdotic/policy.yml"]))
     assert result.verdict == "REQUIRE_REVIEW" and result.findings[0].needs == "@acme/security"
     sam = run(repo, pr(files=[".ecdotic/policy.yml"],
-                       reviews=[{"user": "sam", "state": "APPROVED", "commit": "h1"}]))
+                       reviews=[{"user": "sam", "state": "APPROVED", "commit": "a1b2c3d"}]))
     assert sam.verdict == "ALLOW"
 
 
@@ -530,7 +530,7 @@ def test_codeowners_parsing_and_verdicts_are_unchanged_by_unusual_line_breaks(ch
     root, *_ = checkout
     (root / "CODEOWNERS").write_text(f"* @maya\n# restricted{sep}/.ecdotic/ @sam\n")
     git(root, "commit", "-qam", "CODEOWNERS with an unusual line break")
-    event = pr(files=[".ecdotic/policy.yml"], reviews=[{"user": "maya", "state": "APPROVED", "commit": "h1"}])
+    event = pr(files=[".ecdotic/policy.yml"], reviews=[{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}])
     result = run(root, event)
     assert result.verdict == "REQUIRE_REVIEW"  # the @sam rule still applies, as before
     assert "](" not in linked(root, event)
@@ -558,7 +558,7 @@ def test_a_citation_that_may_name_another_rule_is_never_linked(checkout):
 @pytest.mark.parametrize("name", ["On", "42", "2026-01-01", "[a, b]", "{x: y}"])
 def test_non_string_rule_names_stay_unresolved(repo, name):
     (repo / ".ecdotic/policy.yml").write_text(f"rules:\n  - name: {name}\n    paths: [app]\n    owner: jo\n")
-    event = pr(files=["app"], reviews=[{"user": "jo", "state": "APPROVED", "commit": "h1"}], author="lee")
+    event = pr(files=["app"], reviews=[{"user": "jo", "state": "APPROVED", "commit": "a1b2c3d"}], author="lee")
     assert run(repo, event).verdict == "UNRESOLVED"
 
 
@@ -676,7 +676,7 @@ def owners_only(tmp_path, codeowners):
 def test_without_a_policy_codeowners_are_the_rules(tmp_path):
     root = owners_only(tmp_path, "src/billing/ @maya\n*.md @lee\n")
     event = pr(files=["src/billing/pay.py", "README.md", "src/util.py"],
-               reviews=[{"user": "maya", "state": "APPROVED", "commit": "h1"}])
+               reviews=[{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}])
     result = run(root, event)
     assert result.verdict == "REQUIRE_REVIEW"
     by_path = {f.path: f for f in result.findings}
@@ -725,7 +725,7 @@ def test_an_undeclared_team_is_one_finding_that_says_how_to_fix_it(tmp_path):
 
 def test_without_a_policy_bot_approvals_never_count(tmp_path):
     root = owners_only(tmp_path, "* @ci-approver[bot] @maya\n")
-    result = run(root, pr(files=["a.py"], reviews=[{"user": "ci-approver[bot]", "state": "APPROVED", "commit": "h1"}]))
+    result = run(root, pr(files=["a.py"], reviews=[{"user": "ci-approver[bot]", "state": "APPROVED", "commit": "a1b2c3d"}]))
     assert result.verdict == "REQUIRE_REVIEW"
     assert "agent" in result.findings[0].why
 
@@ -736,7 +736,7 @@ def test_a_policy_with_teams_but_no_rules_keeps_codeowners_as_the_rules(tmp_path
     (root / ".ecdotic" / "policy.yml").write_text('teams:\n  "@acme/core": ["@maya"]\nagents: ["@helper"]\n')
     assert run(root, pr(files=["a.py"], reviews=[])).verdict == "REQUIRE_REVIEW"
     assert run(root, pr(files=["a.py"])).verdict == "ALLOW"
-    by_agent = run(root, pr(files=["a.py"], reviews=[{"user": "helper", "state": "APPROVED", "commit": "h1"}]))
+    by_agent = run(root, pr(files=["a.py"], reviews=[{"user": "helper", "state": "APPROVED", "commit": "a1b2c3d"}]))
     assert by_agent.verdict == "REQUIRE_REVIEW"
 
 
@@ -759,16 +759,16 @@ def test_an_exception_for_a_file_does_not_cover_paths_under_that_name(tmp_path):
 
 def test_an_approval_without_a_verifiable_commit_never_counts(tmp_path):
     root = owners_only(tmp_path, "* @maya\n")
-    no_commit = [{"user": "maya", "state": "APPROVED"}, {"user": "maya", "state": "COMMENTED", "commit": "h1"}]
+    no_commit = [{"user": "maya", "state": "APPROVED"}, {"user": "maya", "state": "COMMENTED", "commit": "a1b2c3d"}]
     assert run(root, pr(files=["a.py"], reviews=no_commit)).verdict == "REQUIRE_REVIEW"
-    no_head = {"author": "jo", "files": ["a.py"], "reviews": [{"user": "maya", "state": "APPROVED", "commit": "h1"}]}
+    no_head = {"author": "jo", "files": ["a.py"], "reviews": [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}]}
     assert run(root, no_head).verdict == "REQUIRE_REVIEW"
 
 
 @pytest.mark.parametrize("bad", ["***/*.rb @sam", "*.py sam", "!*.py @sam", "[ab].py @sam"])
 def test_invalid_codeowners_lines_are_skipped_as_on_github(tmp_path, bad):
     root = owners_only(tmp_path, f"* @maya\n{bad}\n")
-    event = pr(files=["lib/a.py", "lib/a.rb", "a.py", "b.py"], reviews=[{"user": "sam", "state": "APPROVED", "commit": "h1"}])
+    event = pr(files=["lib/a.py", "lib/a.rb", "a.py", "b.py"], reviews=[{"user": "sam", "state": "APPROVED", "commit": "a1b2c3d"}])
     result = run(root, event)
     assert result.verdict == "REQUIRE_REVIEW"
     assert all(f.needs == "@maya" for f in result.findings)
@@ -815,7 +815,7 @@ def test_after_merge_a_rules_change_never_passes_the_gate(tmp_path, change):
     files = {"add-higher": [".github/CODEOWNERS", "scripts/x.sh"],
              "rename-away": ["CODEOWNERS", "old/CODEOWNERS", "scripts/x.sh"],
              "team-swap": [".ecdotic/policy.yml", "scripts/x.sh"]}[change]
-    event = pr(files=files, reviews=[{"user": "sam", "state": "APPROVED", "commit": "h1"}])
+    event = pr(files=files, reviews=[{"user": "sam", "state": "APPROVED", "commit": "a1b2c3d"}])
     result = evaluate(root, event, action="deploy", today=TODAY, merged=True)
     assert result.verdict == "REQUIRE_REVIEW"
 
@@ -849,7 +849,7 @@ def test_any_malformed_policy_part_is_unresolved(tmp_path, policy):
 
 def test_backslash_hash_lines_are_skipped_and_escaped_trailing_spaces_kept(tmp_path):
     root = owners_only(tmp_path, "* @maya\n\\#note @sam\n/release\\  @lee\n")
-    approved_by_sam = pr(files=["#note"], reviews=[{"user": "sam", "state": "APPROVED", "commit": "h1"}])
+    approved_by_sam = pr(files=["#note"], reviews=[{"user": "sam", "state": "APPROVED", "commit": "a1b2c3d"}])
     assert run(root, approved_by_sam).verdict == "REQUIRE_REVIEW"
     assert run(root, pr(files=["release "], reviews=[])).findings[0].needs == "@lee"
 
@@ -885,12 +885,68 @@ def test_cli_gate_after_merge_fails_on_a_rules_change(tmp_path):
 
 def test_github_event_carries_the_merged_state(monkeypatch):
     from pr_check.github import PullRequest
-    payload = {"pull_request": {"number": 7, "head": {"sha": "h1"}, "base": {"sha": "b1"}, "merged": True,
+    payload = {"pull_request": {"number": 7, "head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "merged": True,
                                 "merge_commit_sha": "m1"}, "repository": {"full_name": "acme/x"}}
     pr_obj = PullRequest(payload, "t")
     api = {"/pulls/7/files?per_page=100&page=1": [{"filename": "a.py"}],
            "/pulls/7/reviews?per_page=100&page=1": [],
-           "/pulls/7": {"head": {"sha": "h1"}, "base": {"sha": "b1"}, "changed_files": 1, "user": {"login": "jo"},
+           "/pulls/7": {"head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "changed_files": 1, "user": {"login": "jo"},
                         "merged": True}}
     monkeypatch.setattr(pr_obj, "_call", lambda path, body=None: api[path])
     assert pr_obj.event()["merged"] is True
+
+
+# ---------- third review of #96: a strict schema, so no malformed input reaches Allow ----------
+
+FREEZE = 'rules:\n  - name: F\n    paths: ["config/**"]\n    forbid: true\n'
+
+
+@pytest.mark.parametrize("policy", [
+    'rules:\n  - name: R\n    paths: ["src/**"]\n    forbid: true\n    forbid: false\n',            # duplicate key in a rule
+    FREEZE + 'exceptions:\n  - rule: F\n    paths: ["config/x"]\n    approved_by: sam\n    approved_by: lee\n'
+             '    expires: 2026-12-31\n',
+    'teams:\n  "@Acme/ops": ["@maya"]\n  "acme/ops": ["@lee"]\nrules: []\n',                         # same team twice
+    FREEZE + '  - name: F\n    paths: ["src/**"]\n    forbid: true\n',                                   # rule name twice
+    FREEZE + 'exceptions:\n  - rule: F\n    paths: ["config/x "]\n    approved_by: sam\n    expires: 2026-12-31\n',
+    "[]\n", "teams: []\nrules: []\n", "agents: {}\nrules: []\n", "actions: false\nrules: []\n",
+    "exceptions: {}\nrules: []\n", 'actions:\n  1: ["x/**"]\nrules: []\n',
+    'rules:\n  - name: R\n    paths: ["nothing/**"]\n    runbook: []\n',
+    'rules:\n  - name: R\n    paths: ["nothing/**"]\n    forbid: "yes"\n',
+    'rules:\n  - name: R\n    paths: ["nothing/**"]\n    ownr: "@x"\n',                                 # unknown key
+    FREEZE + 'exceptions:\n  - rule: F\n    paths: ["config/x"]\n    approved_by: sam\n    expires: 20261231\n',
+])
+def test_a_malformed_or_ambiguous_policy_is_unresolved(tmp_path, policy):
+    root = policy_repo(tmp_path, "* @maya\n", policy)
+    assert run(root, pr(files=["src/a.py", "config/x"])).verdict == "UNRESOLVED"
+
+
+@pytest.mark.parametrize("change", [
+    {"head_sha": "not a sha", "reviews": [{"user": "maya", "state": "APPROVED", "commit": "not a sha"}]},
+    {"files": [""]}, {"files": [42]}, {"reviews": {}}, {"merged": "true"},
+])
+def test_malformed_pull_request_evidence_is_never_allow(tmp_path, change):
+    root = owners_only(tmp_path, "* @maya\n")
+    assert run(root, pr(files=["a.py"]) | change).verdict != "ALLOW"
+
+
+def test_the_adapter_trusts_either_source_saying_merged(monkeypatch):
+    from pr_check.github import PullRequest
+    payload = {"pull_request": {"number": 7, "head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "merged": True,
+                                "merge_commit_sha": "m1"}, "repository": {"full_name": "acme/x"}}
+    pr_obj = PullRequest(payload, "t")
+    api = {"/pulls/7/files?per_page=100&page=1": [{"filename": "a.py"}],
+           "/pulls/7/reviews?per_page=100&page=1": [],
+           "/pulls/7": {"head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "changed_files": 1, "user": {"login": "jo"}}}
+    monkeypatch.setattr(pr_obj, "_call", lambda path, body=None: api[path])
+    assert pr_obj.event()["merged"] is True
+
+
+def test_cli_merged_false_is_an_open_pull_request(tmp_path):
+    event = json.loads((DEMO / "scenarios" / "1-approved-release.json").read_text())
+    event["files"] = event["files"] + [".ecdotic/policy.yml"]
+    event["reviews"] = event["reviews"] + [{"user": "sam", "state": "APPROVED", "commit": event["head_sha"]}]
+    event["merged"] = False
+    path = tmp_path / "e.json"
+    path.write_text(json.dumps(event))
+    assert main(["--repo", str(DEMO / "repo"), "--today", "2026-12-14", "--event", str(path),
+                 "--action", "deploy", "--gate"]) == 0

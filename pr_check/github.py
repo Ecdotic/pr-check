@@ -17,7 +17,8 @@ class PullRequest:
         self.head = pr["head"]["sha"]
         self.base = pr["base"]["sha"]
         # After merge, the deploy gate reports on the commit that ships.
-        self.target = pr["merge_commit_sha"] if pr.get("merged") else self.head
+        self.merged = pr.get("merged") is True
+        self.target = pr["merge_commit_sha"] if self.merged else self.head
         self.token = token
         api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
         self.url = f"{api}/repos/{payload['repository']['full_name']}"
@@ -57,7 +58,7 @@ class PullRequest:
         if len(changes) != pr["changed_files"]:
             raise PolicyError("GitHub returned an incomplete file list")
         return {"author": pr["user"]["login"], "head_sha": self.head,
-                "files": sorted(set(files)), "reviews": reviews, "merged": pr.get("merged") is True}
+                "files": sorted(set(files)), "reviews": reviews, "merged": self.merged or pr.get("merged") is True}
 
     def publish(self, verdict: str, title: str, summary: str, gate: bool, name: str) -> str:
         """Post a check run; fall back to a PR comment if the token can't write checks."""
