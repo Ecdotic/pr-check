@@ -169,11 +169,23 @@ def _codeowners_line(line: str) -> tuple[str, list[str]] | None:
     return pattern, owners
 
 
+def _path(value, what: str, pattern: bool = False) -> str:
+    """A repository-relative path or pattern in canonical form, else PolicyError. Patterns may
+    start with / (anchor) and end with / (directory); changed files may do neither."""
+    if not isinstance(value, str) or not value.strip() or "\0" in value or (pattern and value != value.strip()):
+        raise PolicyError(f"{what} {value!r} isn't a valid path")
+    body = value.lstrip("/") if pattern else value
+    body = body[:-1] if pattern and body.endswith("/") else body
+    parts = body.split("/")
+    if (not pattern and value.startswith("/")) or value.startswith("//") or any(p in ("", ".", "..") for p in parts):
+        raise PolicyError(f"{what} {value!r} isn't a valid path")
+    return value
+
+
 def _globs(value, what: str) -> list[str]:
-    if not isinstance(value, list) or not all(isinstance(g, str) for g in value):
+    if not isinstance(value, list) or not value:
         raise PolicyError(f"{what} must be a list of path patterns")
-    if any(g != g.strip() for g in value):
-        raise PolicyError(f"{what} has a pattern with leading or trailing spaces")
+    return [_path(g, what, pattern=True) for g in value]
     return value
 
 
@@ -181,17 +193,29 @@ _RULE_KEYS = {"name", "paths", "owner", "runbook", "forbid", "reason"}
 _EXCEPTION_KEYS = {"rule", "paths", "approved_by", "expires", "reason"}
 
 
-def _no_duplicate_keys(node) -> None:
-    """YAML keeps the last of two equal keys, which could silently drop a freeze; refuse instead."""
+def _plain_yaml(node, seen: set | None = None) -> None:
+    """Only plain YAML: no aliases (so no shared or recursive values), no merge keys (<<), no
+    custom tags, and no key twice in one mapping. YAML would otherwise keep one of two conflicting
+    values, which could silently drop a freeze; refuse instead."""
+    seen = set() if seen is None else seen
+    if id(node) in seen:
+        raise PolicyError(f"{POLICY} uses a YAML alias; write each value out")
+    seen.add(id(node))
     if isinstance(node, yaml.MappingNode):
-        keys = [k.value for k, _ in node.value if isinstance(k, yaml.ScalarNode)]
+        keys = []
+        for k, v in node.value:
+            if not _plain_key(k):
+                raise PolicyError(f"{POLICY} uses a YAML merge key or tagged key; write each value out")
+            keys.append(k.value)
+            _plain_yaml(k, seen)
+            _plain_yaml(v, seen)
         if len(keys) != len(set(keys)):
             raise PolicyError(f"a key appears twice in the same section of {POLICY}")
-        for k, v in node.value:
-            _no_duplicate_keys(v)
     elif isinstance(node, yaml.SequenceNode):
         for v in node.value:
-            _no_duplicate_keys(v)
+            _plain_yaml(v, seen)
+    elif node.tag.startswith("!"):
+        raise PolicyError(f"{POLICY} uses a custom YAML tag")
 
 
 def _section(policy: dict, key: str, kind: type):
@@ -206,7 +230,7 @@ def _section(policy: dict, key: str, kind: type):
 def _validate(policy: dict, node) -> None:
     """Reject any malformed or ambiguous part of the policy before it is used, so nothing is
     silently skipped or overridden. Only the documented shape is accepted."""
-    _no_duplicate_keys(node)
+    _plain_yaml(node)
     teams = _section(policy, "teams", dict)
     names = [handle(t) for t in teams]
     if len(names) != len(set(names)):
@@ -236,8 +260,10 @@ def _validate(policy: dict, node) -> None:
             [matches("x", g) for g in _globs(rule.get("paths"), f"rule {rule['name']!r} paths:")]
             if rule.get("owner") is not None:
                 handle(rule["owner"])
-            if "runbook" in rule and not isinstance(rule["runbook"], str):
-                raise PolicyError(f"rule {rule['name']!r} runbook: must be a path")
+            if "runbook" in rule:
+                _path(rule["runbook"], f"rule {rule['name']!r} runbook:")
+            if "reason" in rule and not (isinstance(rule["reason"], str) and rule["reason"].strip()):
+                raise PolicyError(f"rule {rule['name']!r} reason: must be text")
             if "forbid" in rule and not isinstance(rule["forbid"], bool):
                 raise PolicyError(f"rule {rule['name']!r} forbid: must be true or false")
     exceptions = _section(policy, "exceptions", list)
@@ -250,6 +276,8 @@ def _validate(policy: dict, node) -> None:
             raise PolicyError("every exception needs the rule: it applies to")
         [matches("x", g, dirs=False) for g in _globs(exc.get("paths"), "an exception's paths:")]
         handle(exc.get("approved_by"))
+        if "reason" in exc and not (isinstance(exc["reason"], str) and exc["reason"].strip()):
+            raise PolicyError("an exception's reason: must be text")
         expires = exc.get("expires")
         if not isinstance(expires, (date, str)):
             raise PolicyError("an exception's expires: must be a date (YYYY-MM-DD)")
@@ -280,6 +308,9 @@ class Repo:
         policy_file = root / POLICY
         if policy_file.is_file():
             text = policy_file.read_text()
+            node = yaml.compose(text, Loader=yaml.SafeLoader)
+            if node is not None:
+                _plain_yaml(node)
             policy = yaml.safe_load(text)
             policy = {} if policy is None else policy
             if not isinstance(policy, dict):
@@ -350,6 +381,34 @@ class Repo:
 
 # ---------- approvals ----------
 
+REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"}
+
+
+def _check_event(event) -> None:
+    """The pull request's evidence in exactly the documented shape, else PolicyError."""
+    if not isinstance(event, dict):
+        raise PolicyError("the pull request record must be an object")
+    handle(event.get("author"))
+    if not _sha(event.get("head_sha")):
+        raise PolicyError("the pull request's head commit is missing or malformed")
+    files = event.get("files")
+    if not isinstance(files, list) or not files:
+        raise PolicyError("the pull request's changed files are missing")
+    for f in files:
+        _path(f, "changed file")
+    reviews = event.get("reviews")
+    if not isinstance(reviews, list):
+        raise PolicyError("the pull request's review record is missing")
+    for r in reviews:
+        # GitHub sends commit_id null for some reviews: valid, but such an approval never counts.
+        if not isinstance(r, dict) or str(r.get("state")).upper() not in REVIEW_STATES or "commit" not in r \
+                or not (r["commit"] is None or _sha(r["commit"])):
+            raise PolicyError("the pull request's review record has a malformed review")
+        handle(r.get("user"))
+    if "merged" in event and not isinstance(event["merged"], bool):
+        raise PolicyError("the pull request's merged state is malformed")
+
+
 def _sha(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{7,64}", value) is not None
 
@@ -377,6 +436,8 @@ def approvals(event: dict, agents: set[str]) -> tuple[set[str], dict[str, str]]:
             ignored[user] = "a declared agent can't approve"
         elif not (_sha(head) and _sha(review.get("commit"))):
             ignored[user] = "the approval's commit can't be checked against the current one"
+        elif review["commit"] != head and (head.startswith(review["commit"]) or review["commit"].startswith(head)):
+            ignored[user] = "the approval's commit is abbreviated, so it can't be checked against the current one"
         elif review["commit"] != head:
             ignored[user] = f"approved an earlier commit ({review['commit'][:7]}), not the current one"
         else:
@@ -399,7 +460,8 @@ def evaluate(root: str | Path, event: dict, *, action: str | None = None,
         result = _evaluate(repo, event, action, today or date.today(), merged)
         result.sources, result.citations = repo.sources, repo.citations
         return result
-    except (PolicyError, KeyError, TypeError, ValueError, AttributeError, yaml.YAMLError, OSError) as exc:
+    except (PolicyError, KeyError, TypeError, ValueError, AttributeError, RecursionError, yaml.YAMLError,
+            OSError) as exc:
         f = Finding("UNRESOLVED", "-", "Evidence", POLICY, "repo owner", f"can't evaluate: {exc}")
         return Result("UNRESOLVED", [f], author, False)
 
@@ -464,15 +526,8 @@ def _one_per_team(findings: list[Finding]) -> list[Finding]:
 
 def _evaluate(repo: Repo, event: dict, action: str | None, today: date, merged: bool = False) -> Result:
     policy = repo.policy
+    _check_event(event)
     files = event["files"]
-    if not isinstance(files, list) or not files:
-        raise PolicyError("the pull request's changed files are missing")
-    if not all(isinstance(f, str) and f for f in files):
-        raise PolicyError("the pull request's changed files include an invalid name")
-    if not isinstance(event.get("reviews"), list) or not all(isinstance(r, dict) for r in event["reviews"]):
-        raise PolicyError("the pull request's review record is missing")
-    if "merged" in event and not isinstance(event["merged"], bool):
-        raise PolicyError("the pull request's merged state is malformed")
     agents = {handle(a) for a in policy.get("agents") or []}
     author = handle(event["author"])
     if repo.implicit:  # nobody declared the agents: no GitHub App account's approval counts

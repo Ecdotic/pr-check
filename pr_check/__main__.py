@@ -11,6 +11,13 @@ from datetime import date
 from pr_check import LABEL, Finding, PolicyError, Result, evaluate, markdown, plain, snapshot, source_links
 
 
+def _unique(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise PolicyError("the pull request record has a key twice")
+    return dict(pairs)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="pr_check", description="Ecdotic PR Check")
     ap.add_argument("--repo", default=".", help="checkout holding CODEOWNERS and .ecdotic/policy.yml; in "
@@ -36,7 +43,9 @@ def main(argv: list[str] | None = None) -> int:
             event = pr.event()
         else:
             with open(args.event) as f:
-                event = json.load(f)
+                event = json.load(f, object_pairs_hook=_unique)
+        if not isinstance(event, dict):
+            raise PolicyError("the pull request record must be a JSON object")
         # Just before the rules are read, so links name the evaluated commit and repository and
         # slow GitHub API calls above don't use up the link budget.
         snap = snapshot(args.repo, os.environ.get("GITHUB_SERVER_URL", "https://github.com"))

@@ -17,8 +17,11 @@ class PullRequest:
         self.head = pr["head"]["sha"]
         self.base = pr["base"]["sha"]
         # After merge, the deploy gate reports on the commit that ships.
-        self.merged = pr.get("merged") is True
-        self.target = pr["merge_commit_sha"] if self.merged else self.head
+        if not isinstance(pr.get("merged"), bool):
+            raise PolicyError("the event's merged state is missing or malformed")
+        self.merged = pr["merged"]
+        self.merge_commit = pr.get("merge_commit_sha")
+        self.target = self.merge_commit if self.merged else self.head
         self.token = token
         api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
         self.url = f"{api}/repos/{payload['repository']['full_name']}"
@@ -57,8 +60,14 @@ class PullRequest:
             raise PolicyError("the pull request changed while it was being checked; rerun")
         if len(changes) != pr["changed_files"]:
             raise PolicyError("GitHub returned an incomplete file list")
+        if not isinstance(pr.get("merged"), bool):
+            raise PolicyError("GitHub's merged state is missing or malformed")
+        if pr["merged"] and not self.merged:  # merged while this run started: report on what ships
+            self.merged, self.target = True, pr.get("merge_commit_sha")
+        if self.merged and not (isinstance(self.target, str) and self.target):
+            raise PolicyError("the merged pull request has no merge commit")
         return {"author": pr["user"]["login"], "head_sha": self.head,
-                "files": sorted(set(files)), "reviews": reviews, "merged": self.merged or pr.get("merged") is True}
+                "files": sorted(set(files)), "reviews": reviews, "merged": self.merged}
 
     def publish(self, verdict: str, title: str, summary: str, gate: bool, name: str) -> str:
         """Post a check run; fall back to a PR comment if the token can't write checks."""

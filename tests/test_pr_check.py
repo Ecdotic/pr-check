@@ -604,7 +604,7 @@ def test_ambiguous_yaml_citations_are_never_linked(checkout, policy):
     git(root, "commit", "-qam", "ambiguous YAML")
     event = pr(files=["scripts/deploy.sh"], reviews=[])
     result = run(root, event)
-    assert [(f.rule, f.needs) for f in result.findings] == [("Deploy", "@jo")]  # the policy really applies
+    assert result.verdict == "UNRESOLVED"  # aliases and merge keys are refused, not interpreted
     assert "policy.yml#" not in linked(root, event)
 
 
@@ -760,9 +760,9 @@ def test_an_exception_for_a_file_does_not_cover_paths_under_that_name(tmp_path):
 def test_an_approval_without_a_verifiable_commit_never_counts(tmp_path):
     root = owners_only(tmp_path, "* @maya\n")
     no_commit = [{"user": "maya", "state": "APPROVED"}, {"user": "maya", "state": "COMMENTED", "commit": "a1b2c3d"}]
-    assert run(root, pr(files=["a.py"], reviews=no_commit)).verdict == "REQUIRE_REVIEW"
+    assert run(root, pr(files=["a.py"], reviews=no_commit)).verdict == "UNRESOLVED"
     no_head = {"author": "jo", "files": ["a.py"], "reviews": [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}]}
-    assert run(root, no_head).verdict == "REQUIRE_REVIEW"
+    assert run(root, no_head).verdict == "UNRESOLVED"
 
 
 @pytest.mark.parametrize("bad", ["***/*.rb @sam", "*.py sam", "!*.py @sam", "[ab].py @sam"])
@@ -936,7 +936,8 @@ def test_the_adapter_trusts_either_source_saying_merged(monkeypatch):
     pr_obj = PullRequest(payload, "t")
     api = {"/pulls/7/files?per_page=100&page=1": [{"filename": "a.py"}],
            "/pulls/7/reviews?per_page=100&page=1": [],
-           "/pulls/7": {"head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "changed_files": 1, "user": {"login": "jo"}}}
+           "/pulls/7": {"head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "changed_files": 1, "user": {"login": "jo"},
+                        "merged": False}}
     monkeypatch.setattr(pr_obj, "_call", lambda path, body=None: api[path])
     assert pr_obj.event()["merged"] is True
 
@@ -950,3 +951,97 @@ def test_cli_merged_false_is_an_open_pull_request(tmp_path):
     path.write_text(json.dumps(event))
     assert main(["--repo", str(DEMO / "repo"), "--today", "2026-12-14", "--event", str(path),
                  "--action", "deploy", "--gate"]) == 0
+
+
+# ---------- fourth review of #96: allow-lists instead of case-by-case rejection ----------
+
+@pytest.mark.parametrize("policy", [
+    'rules:\n  - name: F\n    paths: ["config/**"]\n    <<: [{forbid: false}, {forbid: true}]\n',   # merge keys
+    'base: &b\nrules:\n  - name: F\n    paths: ["config/**"]\n    forbid: true\n',               # anchors
+    'rules:\n  - name: F\n    paths: ["config/**"]\n    reason: &c [*c]\n',                         # recursion
+    'rules:\n  - name: F\n    paths: ["config/**"]\n    runbook: ""\n',
+    'rules:\n  - name: F\n    paths: ["config/**"]\n    forbid: true\n    reason: [x]\n',
+    'rules:\n  - name: F\n    paths: ["./config/**"]\n    forbid: true\n',
+    'rules:\n  - name: F\n    paths: ["config/../x"]\n    forbid: true\n',
+])
+def test_policy_outside_the_documented_shape_is_unresolved(tmp_path, policy):
+    root = policy_repo(tmp_path, "* @maya\n", policy)
+    assert run(root, pr(files=["config/x"])).verdict == "UNRESOLVED"
+
+
+@pytest.mark.parametrize("change", [
+    {"files": ["./config/x"]}, {"files": ["config/x\0"]}, {"files": ["/config/x"]}, {"files": ["a//b"]},
+    {"reviews": [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}, {"user": "lee", "commit": "a1b2c3d"}]},
+    {"reviews": [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}, {"state": "COMMENTED", "commit": "a1b2c3d"}]},
+    {"reviews": [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}, {"user": "lee", "state": "APPROVED"}]},
+    {"reviews": [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}, {"user": "lee", "state": "WHATEVER", "commit": "a1b2c3d"}]},
+])
+def test_pull_request_evidence_outside_the_schema_is_unresolved(tmp_path, change):
+    root = owners_only(tmp_path, "* @maya\n")
+    assert run(root, pr(files=["config/x"]) | change).verdict == "UNRESOLVED"
+
+
+def test_a_missing_head_sha_is_unresolved_even_without_reviews(tmp_path):
+    root = policy_repo(tmp_path, "", FREEZE + 'exceptions:\n  - rule: F\n    paths: ["config/x"]\n'
+                       '    approved_by: sam\n    expires: 2026-12-31\n')
+    event = {"author": "jo", "files": ["config/x"], "reviews": []}
+    assert run(root, event).verdict == "UNRESOLVED"
+
+
+def test_cli_rejects_duplicate_json_keys_and_non_object_events(tmp_path):
+    common = ["--repo", str(DEMO / "repo"), "--today", "2026-12-14", "--gate"]
+    dup = tmp_path / "dup.json"
+    dup.write_text('{"author": "jo", "head_sha": "c41f0a2", "files": ["x"], "reviews": [], "merged": true, "merged": false}')
+    assert main(common + ["--event", str(dup)]) == 1
+    arr = tmp_path / "arr.json"
+    arr.write_text("[]")
+    assert main(common + ["--event", str(arr)]) == 1
+
+
+def test_an_abbreviated_review_commit_is_not_called_an_earlier_commit(tmp_path):
+    root = owners_only(tmp_path, "* @maya\n")
+    event = pr(head_sha="a1b2c3d" + "0" * 33, files=["a.py"])
+    result = run(root, event)
+    assert result.verdict == "REQUIRE_REVIEW"
+    assert "earlier commit" not in result.findings[0].why
+
+
+@pytest.mark.parametrize("webhook,api", [("true", None), (True, None), (False, None)])
+def test_the_adapter_needs_a_boolean_merged_state(monkeypatch, webhook, api):
+    from pr_check import PolicyError
+    from pr_check.github import PullRequest
+    payload = {"pull_request": {"number": 7, "head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "merged": webhook,
+                                "merge_commit_sha": "m1"}, "repository": {"full_name": "acme/x"}}
+    with pytest.raises(PolicyError):
+        pr_obj = PullRequest(payload, "t")
+        api_pr = {"head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "changed_files": 1, "user": {"login": "jo"},
+                  "merged": api, "merge_commit_sha": "m1"}
+        calls = {"/pulls/7/files?per_page=100&page=1": [{"filename": "a.py"}],
+                 "/pulls/7/reviews?per_page=100&page=1": [], "/pulls/7": api_pr}
+        monkeypatch.setattr(pr_obj, "_call", lambda path, body=None: calls[path])
+        pr_obj.event()
+
+
+def test_the_adapter_posts_to_the_merge_commit_when_the_api_says_merged(monkeypatch):
+    from pr_check.github import PullRequest
+    payload = {"pull_request": {"number": 7, "head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "merged": False,
+                                "merge_commit_sha": None}, "repository": {"full_name": "acme/x"}}
+    pr_obj = PullRequest(payload, "t")
+    api_pr = {"head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "changed_files": 1, "user": {"login": "jo"},
+              "merged": True, "merge_commit_sha": "feedbee"}
+    calls = {"/pulls/7/files?per_page=100&page=1": [{"filename": "a.py"}],
+             "/pulls/7/reviews?per_page=100&page=1": [], "/pulls/7": api_pr}
+    monkeypatch.setattr(pr_obj, "_call", lambda path, body=None: calls[path])
+    assert pr_obj.event()["merged"] is True
+    assert pr_obj.target == "feedbee"
+
+
+def test_a_null_review_commit_from_github_is_valid_but_never_counts(tmp_path):
+    # GitHub returns commit_id null for some reviews (e.g. after force pushes): real data, not malformed.
+    root = owners_only(tmp_path, "* @maya\n")
+    reviews = [{"user": "lee", "state": "COMMENTED", "commit": None}, {"user": "maya", "state": "APPROVED", "commit": None}]
+    result = run(root, pr(files=["a.py"], reviews=reviews))
+    assert result.verdict == "REQUIRE_REVIEW"
+    assert "can't be checked" in result.findings[0].why
+    with_valid = reviews + [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}]
+    assert run(root, pr(files=["a.py"], reviews=with_valid)).verdict == "ALLOW"
