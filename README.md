@@ -2,9 +2,19 @@
 
 [![test](https://github.com/ecdotic/pr-check/actions/workflows/test.yml/badge.svg)](https://github.com/ecdotic/pr-check/actions/workflows/test.yml)
 
-AI writes more of the commits now, and doc tools and agents treat whatever merged as the truth. Ecdotic PR Check checks each pull request against what your repo has declared (owners, policy and runbooks) before the docs and agents inherit the change. Each verdict is Allow, Require review, Block or Unresolved, with the file and line it rests on. In the recommended workflow, each cited line links to the commit the rules were read from.
+PR Check is a GitHub Action that checks whether the right person approved each pull request, and shows you the rule behind its answer. It works with the CODEOWNERS file you already have.
 
-Every decision is made by code from declared rules. No model guesses. Missing evidence returns Unresolved, never Allow.
+Here is its result on [a real demo pull request](https://github.com/ecdotic/pr-check-demo/pull/4) that raises a production rate limit:
+
+> **⛔ Block**
+>
+> | File | Rule | Evidence | Why |
+> |---|---|---|---|
+> | `config/production/payments.yml` | Production config freeze | [`.ecdotic/policy.yml:30`](https://github.com/ecdotic/pr-check-demo/blob/50adcac7990578160e874ea26fb057e2daf05341/.ecdotic/policy.yml#L30) | production config is frozen for the year-end close; the exception approved by @sam expired on 2026-11-30 |
+
+Every pull request gets one of four verdicts: **Allow**, **Require review**, **Block** or **Unresolved**. Fixed rules decide, not an AI model. If evidence is missing, the verdict is Unresolved, never Allow.
+
+This matters more as AI agents write and review code. An approval from the author, from an agent you've listed, or for an earlier commit doesn't count.
 
 ## What it catches
 
@@ -17,9 +27,10 @@ Every decision is made by code from declared rules. No model guesses. Missing ev
 | A pull request edits the policy or CODEOWNERS | Require review by the owner of the rules |
 | A team's members or a path's owner aren't declared | Unresolved |
 
-## See it on real pull requests
+## See the evidence
 
-[ecdotic/pr-check-demo](https://github.com/ecdotic/pr-check-demo/pulls) has five open pull requests with the Action installed: one Allowed, three needing review, one Blocked.
+- [Five open demo pull requests](https://github.com/ecdotic/pr-check-demo/pulls) with the Action installed: one Allowed, three needing review, one Blocked. The people and teams in the demo's rules are made up.
+- [200 merged pull requests](https://github.com/ecdotic/pr-check-evidence) from 8 public repos, with every verdict and a script to re-run them.
 
 ## Try it in 30 seconds
 
