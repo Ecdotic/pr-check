@@ -20,10 +20,13 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      # Read the rules from the base branch, so a pull request can't rewrite its own gate.
+      # Read the rules from the newest commit of the base branch: a pull request can't rewrite them,
+      # and rules added after it opened still apply. (base.sha stays at the commit it was opened from.)
+      # After merge these rules include the pull request's own edits, so the gate always checks
+      # changes to the rules files and needs their owner's approval for them.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
       - uses: ecdotic/pr-check@v1
         if: github.event.pull_request.merged != true

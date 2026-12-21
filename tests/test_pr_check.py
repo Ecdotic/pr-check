@@ -748,3 +748,68 @@ def test_a_policy_with_teams_but_no_rules_keeps_codeowners_as_the_rules(tmp_path
     assert run(root, pr(files=["a.py"])).verdict == "ALLOW"
     by_agent = run(root, pr(files=["a.py"], reviews=[{"user": "helper", "state": "APPROVED", "commit": "h1"}]))
     assert by_agent.verdict == "REQUIRE_REVIEW"
+
+
+# ---------- review findings on PR #96: no input may turn into a wrong Allow ----------
+
+def policy_repo(tmp_path, codeowners, policy):
+    root = owners_only(tmp_path, codeowners)
+    (root / ".ecdotic").mkdir()
+    (root / ".ecdotic" / "policy.yml").write_text(policy)
+    return root
+
+
+def test_an_exception_for_a_file_does_not_cover_paths_under_that_name(tmp_path):
+    root = policy_repo(tmp_path, "", 'rules:\n  - name: Freeze\n    paths: ["config/**"]\n    forbid: true\n'
+                       'exceptions:\n  - rule: Freeze\n    paths: ["config/prod.yml"]\n    approved_by: sam\n'
+                       '    expires: 2026-12-31\n')
+    result = run(root, pr(files=["config/prod.yml/extra.yml"], reviews=[]))
+    assert result.verdict == "BLOCK"
+
+
+def test_an_approval_without_a_verifiable_commit_never_counts(tmp_path):
+    root = owners_only(tmp_path, "* @maya\n")
+    no_commit = [{"user": "maya", "state": "APPROVED"}, {"user": "maya", "state": "COMMENTED", "commit": "h1"}]
+    assert run(root, pr(files=["a.py"], reviews=no_commit)).verdict == "REQUIRE_REVIEW"
+    no_head = {"author": "jo", "files": ["a.py"], "reviews": [{"user": "maya", "state": "APPROVED", "commit": "h1"}]}
+    assert run(root, no_head).verdict == "REQUIRE_REVIEW"
+
+
+@pytest.mark.parametrize("bad", ["***/*.rb @sam", "*.py sam", "!*.py @sam", "[ab].py @sam"])
+def test_invalid_codeowners_lines_are_skipped_as_on_github(tmp_path, bad):
+    root = owners_only(tmp_path, f"* @maya\n{bad}\n")
+    event = pr(files=["lib/a.py", "lib/a.rb", "a.py", "b.py"], reviews=[{"user": "sam", "state": "APPROVED", "commit": "h1"}])
+    result = run(root, event)
+    assert result.verdict == "REQUIRE_REVIEW"
+    assert all(f.needs == "@maya" for f in result.findings)
+
+
+@pytest.mark.parametrize("line,path", [
+    ("apps/ @maya", "src/apps/pay.py"),
+    ("/release\\ notes/ @maya", "release notes/secret.md"),
+    ("/apps/github @maya", "apps/github/a\nb"),
+])
+def test_valid_codeowners_patterns_cover_their_files(tmp_path, line, path):
+    root = owners_only(tmp_path, line + "\n")
+    assert run(root, pr(files=[path], reviews=[])).verdict == "REQUIRE_REVIEW"
+
+
+@pytest.mark.parametrize("policy", ["rules: null\n", "rules: {}\n", "rules: [plain]\n",
+                                    'rules:\n  - name: R\n    paths: "src/**"\n'])
+def test_malformed_rules_are_unresolved(tmp_path, policy):
+    root = policy_repo(tmp_path, "* @maya\n", policy)
+    assert run(root, pr(files=["src/x.py"], reviews=[])).verdict == "UNRESOLVED"
+
+
+def test_a_malformed_action_is_unresolved(tmp_path):
+    root = policy_repo(tmp_path, "* @maya\n", 'actions:\n  deploy: "deploy"\nrules: []\n')
+    assert run(root, pr(files=["deploy/extra.py"], reviews=[]), action="deploy").verdict == "UNRESOLVED"
+
+
+def test_the_deploy_gate_always_checks_changes_to_the_rules(repo):
+    # After merge the gate reads the base branch's newest rules, which include the pull request's own
+    # edits; a rules change outside the action's files must still need the rules owner.
+    event = pr(files=["scripts/deploy.sh", "docs/runbooks/release.md", ".ecdotic/policy.yml"])
+    result = run(repo, event, action="deploy")
+    assert result.verdict == "REQUIRE_REVIEW"
+    assert any(f.path == ".ecdotic/policy.yml" and f.rule == "Changes to the rules" for f in result.findings)

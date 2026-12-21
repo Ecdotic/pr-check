@@ -65,17 +65,18 @@ def handle(name: str) -> str:
     return "@" + name.strip().lstrip("@").lower()
 
 
-def matches(path: str, pattern: str) -> bool:
+def matches(path: str, pattern: str, dirs: bool = True) -> bool:
     """Gitignore-style subset: *, ?, **; a leading / anchors; a bare name matches at any depth.
 
     As in CODEOWNERS, a pattern whose last part has no wildcard also owns everything under it
     (`docs/api` owns `docs/api/x/y.md`), while `docs/*` owns only the files directly in docs/.
+    `dirs=False` turns that off, for grants such as exceptions that must name exactly what they cover.
     """
     pat = pattern.strip()
+    if "/" not in pat.rstrip("/"):  # a trailing slash doesn't anchor: `apps/` is any apps directory
+        pat = "**/" + pat
     if pat.endswith("/"):
         pat += "**"
-    if "/" not in pat.rstrip("/"):
-        pat = "**/" + pat
     regex = ""
     parts = pat.lstrip("/").split("/")
     for i, part in enumerate(parts):
@@ -86,9 +87,9 @@ def matches(path: str, pattern: str) -> bool:
         regex += re.escape(part).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
         if not last:
             regex += "/"
-    if not any(ch in parts[-1] for ch in "*?"):
+    if dirs and not any(ch in parts[-1] for ch in "*?"):
         regex += "(?:/.*)?"  # a directory owns its contents
-    return re.fullmatch(regex, path) is not None
+    return re.fullmatch(regex, path, re.DOTALL) is not None
 
 
 def _line_of(text: str, needle: str) -> int | None:
@@ -147,6 +148,29 @@ def _marks(node) -> dict:
     return out
 
 
+_OWNER = re.compile(r"@[\w.-]+(/[\w.-]+)?(\[bot\])?|[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def _codeowners_line(line: str) -> tuple[str, list[str]] | None:
+    """(pattern, owners) for a valid line. Lines GitHub would skip as invalid are skipped here too:
+    negation (!), character ranges ([ ]), *** and owners that aren't @user, @org/team or an email."""
+    tokens = re.findall(r"(?:\\.|\S)+", re.split(r"(?<!\\)#", line, maxsplit=1)[0])
+    if not tokens:
+        return None
+    pattern, owners = tokens[0].replace("\\ ", " "), tokens[1:]
+    if pattern.startswith("!") or "[" in pattern or "]" in pattern or "***" in pattern:
+        return None
+    if not all(_OWNER.fullmatch(o) for o in owners):
+        return None
+    return pattern, owners
+
+
+def _globs(value, what: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(g, str) for g in value):
+        raise PolicyError(f"{what} must be a list of path patterns")
+    return value
+
+
 @dataclass
 class Repo:
     root: Path
@@ -189,9 +213,9 @@ class Repo:
                 owners_text = f.read_text()
                 repo.sources[name] = owners_text
                 for n, line in enumerate(owners_text.splitlines(), 1):
-                    parts = line.split("#", 1)[0].split()
-                    if parts:
-                        repo.codeowners.append((parts[0], parts[1:], repo.cite(name, n)))
+                    row = _codeowners_line(line)
+                    if row:
+                        repo.codeowners.append((*row, repo.cite(name, n)))
                 break
         if repo.implicit and not repo.owners_file:
             raise PolicyError(f"no CODEOWNERS file and no rules: in {POLICY}; add either one "
@@ -260,7 +284,9 @@ def approvals(event: dict, agents: set[str]) -> tuple[set[str], dict[str, str]]:
             ignored[user] = "authors can't approve their own change"
         elif user in agents:
             ignored[user] = "a declared agent can't approve"
-        elif head and review.get("commit") and review["commit"] != head:
+        elif not (head and review.get("commit")):
+            ignored[user] = "the approval's commit can't be checked against the current one"
+        elif review["commit"] != head:
             ignored[user] = f"approved an earlier commit ({review['commit'][:7]}), not the current one"
         else:
             valid.add(user)
@@ -342,12 +368,18 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Resul
 
     paths = sorted(set(files))
     if action:
-        globs = (policy.get("actions") or {}).get(action)
+        actions = policy.get("actions") or {}
+        globs = actions.get(action) if isinstance(actions, dict) else None
+        if globs is not None:
+            globs = _globs(globs, f"actions: {action}")
         if not globs:
             raise PolicyError(f"action {action!r} isn't declared under actions: in {POLICY}")
-        paths = [p for p in paths if any(matches(p, g) for g in globs)]
+        # Rules files always count: after merge the gate reads rules that include this change.
+        paths = [p for p in paths if p == POLICY or p in CODEOWNERS_PATHS or any(matches(p, g) for g in globs)]
 
-    rules = policy.get("rules") or []
+    rules = [] if repo.implicit else policy.get("rules")
+    if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+        raise PolicyError("rules: must be a list of rules")
     exceptions = policy.get("exceptions") or []
     out: list[Finding] = []
 
@@ -371,7 +403,7 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Resul
         for r, rule in enumerate(rules):
             name = rule.get("name")
             globs = rule.get("paths")
-            if not name or not isinstance(globs, list):
+            if not name or not isinstance(globs, list) or not all(isinstance(g, str) for g in globs):
                 raise PolicyError("every rule needs a name and a paths: list")
             if not any(matches(path, g) for g in globs):
                 continue
@@ -380,7 +412,7 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Resul
             if rule.get("forbid"):
                 live = expired = None
                 for e, exc in enumerate(exceptions):
-                    if exc.get("rule") != name or not any(matches(path, g) for g in exc.get("paths", [])):
+                    if exc.get("rule") != name or not any(matches(path, g, dirs=False) for g in _globs(exc.get("paths"), "an exception's paths:")):
                         continue
                     until = date.fromisoformat(str(exc["expires"]))
                     if until >= today:
@@ -566,7 +598,7 @@ def source_links(result: Result, snap: Snapshot | None) -> dict[str, str]:
     evaluation, the line exists, and the text evaluated equals the file at the snapshot's commit,
     read from git's object store (so pathspecs, index flags, replacement objects and later checkout
     changes can't vouch for other contents). Everything else renders as plain text. This does not
-    prove the commit exists on GitHub: in the recommended Actions checkout of the base commit it
+    prove the commit exists on GitHub: in the recommended Actions checkout of the base branch it
     does; a local checkout with unpushed commits can yield links that don't open.
     """
     if snap is None:
