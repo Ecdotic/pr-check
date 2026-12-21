@@ -97,8 +97,11 @@ def matches(path: str, pattern: str, dirs: bool = True) -> bool:
 
 
 def _line_of(text: str, needle: str) -> int | None:
+    """First line naming `needle` as a whole path: `deploy.sh` is not found in `deploy.sh.example`
+    or `my-deploy.sh`; it may follow a `/` and end a sentence."""
+    pattern = re.compile(r"(?<![\w.-])" + re.escape(needle) + r"(?![\w/-]|\.\w)")
     for n, line in enumerate(text.splitlines(), 1):
-        if needle in line:
+        if pattern.search(line):
             return n
     return None
 
@@ -266,6 +269,9 @@ def _validate(policy: dict, node) -> None:
                 raise PolicyError(f"rule {rule['name']!r} reason: must be text")
             if "forbid" in rule and not isinstance(rule["forbid"], bool):
                 raise PolicyError(f"rule {rule['name']!r} forbid: must be true or false")
+            if rule.get("forbid") and (rule.get("owner") is not None or "runbook" in rule):
+                raise PolicyError(f"rule {rule['name']!r} is a freeze (forbid: true), so it can't also name an "
+                                  "owner or runbook; write a separate rule")
     exceptions = _section(policy, "exceptions", list)
     if not all(isinstance(e, dict) for e in exceptions):
         raise PolicyError("exceptions: must be a list of exceptions")
@@ -294,6 +300,7 @@ class Repo:
     marks: dict = field(default_factory=dict)  # (section, index, key) -> line in the policy file
     citations: dict = field(default_factory=dict)  # label -> {(path, line or None)}
     implicit: bool = False  # no rules declared: CODEOWNERS alone is the rules
+    invalid_owner_lines: list = field(default_factory=list)  # (pattern, "file:line") GitHub skips
 
     def cite(self, path: str, line: int | None = None, confirmed: bool = True) -> str:
         """An evidence label, recorded with the exact file and line it names. A label that isn't
@@ -334,6 +341,10 @@ class Repo:
                     row = _codeowners_line(line)
                     if row:
                         repo.codeowners.append((*row, repo.cite(name, n)))
+                    else:
+                        tokens = re.split(r"(?<!\\)#", line, maxsplit=1)[0].split()
+                        if tokens:  # an invalid line GitHub skips: never ownership, but never silent
+                            repo.invalid_owner_lines.append((tokens[0], repo.cite(name, n)))
                 break
         if repo.implicit and not repo.owners_file:
             raise PolicyError(f"no CODEOWNERS file and no rules: in {POLICY}; add either one "
@@ -407,6 +418,9 @@ def _check_event(event) -> None:
         handle(r.get("user"))
     if "merged" in event and not isinstance(event["merged"], bool):
         raise PolicyError("the pull request's merged state is malformed")
+    removed = event.get("removed", [])
+    if not isinstance(removed, list) or not set(removed) <= set(files):
+        raise PolicyError("the pull request's removed files must be among its changed files")
 
 
 def _sha(value) -> bool:
@@ -528,6 +542,7 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date, merged: 
     policy = repo.policy
     _check_event(event)
     files = event["files"]
+    removed = set(event.get("removed") or [])
     agents = {handle(a) for a in policy.get("agents") or []}
     author = handle(event["author"])
     if repo.implicit:  # nobody declared the agents: no GitHub App account's approval counts
@@ -560,15 +575,27 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date, merged: 
                                "the rules read after merge include this change, so its approval can't be "
                                "judged by them; have the rules' owner confirm it, then deploy"))
             continue
-        if path == POLICY or path in CODEOWNERS_PATHS:
+        elif path == POLICY or path in CODEOWNERS_PATHS:
             hit = repo.codeowner(path)
             if hit:
                 _owner_check(repo, path, "Changes to the rules", hit[0], hit[1], valid, ignored, out)
             else:
                 out.append(Finding("UNRESOLVED", path, "Changes to the rules", repo.cite("CODEOWNERS"), "repo owner",
                                    f"{path} has no declared owner in CODEOWNERS"))
-            continue
+        rules_file = path == POLICY or path in CODEOWNERS_PATHS  # declared rules (a freeze) still apply
 
+        for pattern, where in repo.invalid_owner_lines:
+            try:
+                covered = matches(path, pattern)
+            except (PolicyError, re.error):
+                covered = False
+            if covered:
+                out.append(Finding("UNRESOLVED", path, "Code owners", where, "CODEOWNERS owner",
+                                   f"{where} would cover this file but isn't valid CODEOWNERS syntax, so GitHub "
+                                   "skips it; fix the line so its owner is known"))
+
+        if repo.implicit and rules_file:
+            continue
         if repo.implicit:  # CODEOWNERS alone: each owned file needs its owner's approval
             hit = repo.codeowner(path)
             if hit:
@@ -631,7 +658,11 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date, merged: 
                 else:
                     text = ""
                 line = _line_of(text, path) or _line_of(text, Path(path).name)
-                if not line:
+                if runbook in removed:
+                    out.append(Finding("UNRESOLVED", path, f"{name}: runbook", repo.cite(runbook), "runbook owner",
+                                       f"this pull request removes or renames {runbook}, which is declared for this "
+                                       "path; update the rule's runbook: or keep the file"))
+                elif not line:
                     out.append(Finding("UNRESOLVED", path, f"{name}: runbook", repo.cite(runbook), "runbook owner",
                                        f"{runbook} is declared for this path but doesn't describe it"))
                 elif runbook not in files:

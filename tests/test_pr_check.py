@@ -770,8 +770,11 @@ def test_invalid_codeowners_lines_are_skipped_as_on_github(tmp_path, bad):
     root = owners_only(tmp_path, f"* @maya\n{bad}\n")
     event = pr(files=["lib/a.py", "lib/a.rb", "a.py", "b.py"], reviews=[{"user": "sam", "state": "APPROVED", "commit": "a1b2c3d"}])
     result = run(root, event)
-    assert result.verdict == "REQUIRE_REVIEW"
-    assert all(f.needs == "@maya" for f in result.findings)
+    # The invalid line never grants ownership (Sam's approval doesn't count); where it would cover a
+    # file it is reported as Unresolved instead of being skipped silently.
+    assert result.verdict in ("REQUIRE_REVIEW", "UNRESOLVED")
+    assert not any(f.verdict == "ALLOW" for f in result.findings)
+    assert all(f.needs in ("@maya", "CODEOWNERS owner") for f in result.findings)
 
 
 @pytest.mark.parametrize("line,path", [
@@ -1045,3 +1048,76 @@ def test_a_null_review_commit_from_github_is_valid_but_never_counts(tmp_path):
     assert "can't be checked" in result.findings[0].why
     with_valid = reviews + [{"user": "maya", "state": "APPROVED", "commit": "a1b2c3d"}]
     assert run(root, pr(files=["a.py"], reviews=with_valid)).verdict == "ALLOW"
+
+
+# ---------- final review of #96: realistic pull requests and admin mistakes ----------
+
+def test_a_freeze_on_the_rules_files_applies_to_them(tmp_path):
+    root = policy_repo(tmp_path, "* @maya\n", 'rules:\n  - name: Rules freeze\n    paths: [".ecdotic/**"]\n    forbid: true\n')
+    assert run(root, pr(files=[".ecdotic/policy.yml"])).verdict == "BLOCK"
+
+
+def test_a_removed_runbook_is_not_an_updated_runbook(repo):
+    event = pr() | {"removed": ["docs/runbooks/release.md"]}
+    assert run(repo, event).verdict == "UNRESOLVED"
+
+
+def test_removed_paths_must_be_changed_files(repo):
+    assert run(repo, pr() | {"removed": ["elsewhere.md"]}).verdict == "UNRESOLVED"
+
+
+def test_an_invalid_codeowners_line_covering_a_file_is_unresolved(tmp_path):
+    root = owners_only(tmp_path, "/src/ maya\n")
+    result = run(root, pr(files=["src/pay.py"], reviews=[]))
+    assert result.verdict == "UNRESOLVED"
+    assert "CODEOWNERS:1" in result.findings[0].evidence
+
+
+def test_a_freeze_rule_cannot_also_name_an_owner(tmp_path):
+    root = policy_repo(tmp_path, "", 'rules:\n  - name: F\n    paths: ["config/**"]\n    forbid: true\n    owner: "@maya"\n'
+                       'exceptions:\n  - rule: F\n    paths: ["config/x"]\n    approved_by: sam\n    expires: 2026-12-31\n')
+    assert run(root, pr(files=["config/x"], reviews=[])).verdict == "UNRESOLVED"
+
+
+def test_a_runbook_naming_a_longer_file_does_not_describe_this_one(tmp_path):
+    root = policy_repo(tmp_path, "* @maya\n", 'rules:\n  - name: R\n    paths: ["scripts/deploy.sh"]\n'
+                       '    runbook: docs/release.md\n')
+    (root / "docs").mkdir()
+    (root / "docs" / "release.md").write_text("Copy scripts/deploy.sh.example first.\n")
+    assert run(root, pr(files=["scripts/deploy.sh", "docs/release.md"])).verdict == "UNRESOLVED"
+    (root / "docs" / "release.md").write_text("Run scripts/deploy.sh.\n")
+    assert run(root, pr(files=["scripts/deploy.sh", "docs/release.md"])).verdict == "ALLOW"
+
+
+def test_the_adapter_refuses_a_file_list_read_while_the_head_moved(monkeypatch):
+    from pr_check import PolicyError
+    from pr_check.github import PullRequest
+    payload = {"pull_request": {"number": 7, "head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "merged": False,
+                                "merge_commit_sha": None}, "repository": {"full_name": "acme/x"}}
+    pr_obj = PullRequest(payload, "t")
+    heads = iter(["ffff000", "a1b2c3d"])  # moved while the files were read, then back
+    def call(path, body=None):
+        if path == "/pulls/7":
+            return {"head": {"sha": next(heads)}, "base": {"sha": "b1"}, "changed_files": 1,
+                    "user": {"login": "jo"}, "merged": False}
+        return {"/pulls/7/files?per_page=100&page=1": [{"filename": "a.py"}],
+                "/pulls/7/reviews?per_page=100&page=1": []}[path]
+    monkeypatch.setattr(pr_obj, "_call", call)
+    with pytest.raises(PolicyError):
+        pr_obj.event()
+
+
+def test_the_adapter_reports_removed_and_renamed_away_paths(monkeypatch):
+    from pr_check.github import PullRequest
+    payload = {"pull_request": {"number": 7, "head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "merged": False,
+                                "merge_commit_sha": None}, "repository": {"full_name": "acme/x"}}
+    pr_obj = PullRequest(payload, "t")
+    api = {"/pulls/7": {"head": {"sha": "a1b2c3d"}, "base": {"sha": "b1"}, "changed_files": 2,
+                        "user": {"login": "jo"}, "merged": False},
+           "/pulls/7/files?per_page=100&page=1": [{"filename": "gone.md", "status": "removed"},
+                                                  {"filename": "new.md", "status": "renamed", "previous_filename": "old.md"}],
+           "/pulls/7/reviews?per_page=100&page=1": []}
+    monkeypatch.setattr(pr_obj, "_call", lambda path, body=None: api[path])
+    event = pr_obj.event()
+    assert event["removed"] == ["gone.md", "old.md"]
+    assert event["files"] == ["gone.md", "new.md", "old.md"]

@@ -45,19 +45,29 @@ class PullRequest:
                 return out
             page += 1
 
-    def event(self) -> dict:
-        """The check's input: author, head commit, every touched path, and the review record."""
-        changes = self._pages("files")
-        files = []
-        for c in changes:
-            files.append(c["filename"])
-            if c.get("previous_filename"):
-                files.append(c["previous_filename"])  # a rename touches both paths
-        reviews = [{"user": r["user"]["login"], "state": r["state"], "commit": r.get("commit_id")}
-                   for r in self._pages("reviews") if r.get("user")]
+    def _current(self) -> dict:
         pr = self._call(f"/pulls/{self.number}")
         if pr["head"]["sha"] != self.head or pr["base"]["sha"] != self.base:
             raise PolicyError("the pull request changed while it was being checked; rerun")
+        return pr
+
+    def event(self) -> dict:
+        """The check's input: author, head commit, every touched path, and the review record.
+        The head is read before and after the files and reviews, so all of them belong to it."""
+        self._current()
+        changes = self._pages("files")
+        files, removed = [], []
+        for c in changes:
+            files.append(c["filename"])
+            if c.get("status") == "removed":
+                removed.append(c["filename"])
+            if c.get("previous_filename"):
+                files.append(c["previous_filename"])  # a rename touches both paths
+                removed.append(c["previous_filename"])
+        # A deleted account's reviews come back with no user; they can't be anyone's approval.
+        reviews = [{"user": r["user"]["login"], "state": r["state"], "commit": r.get("commit_id")}
+                   for r in self._pages("reviews") if r.get("user")]
+        pr = self._current()
         if len(changes) != pr["changed_files"]:
             raise PolicyError("GitHub returned an incomplete file list")
         if not isinstance(pr.get("merged"), bool):
@@ -66,8 +76,8 @@ class PullRequest:
             self.merged, self.target = True, pr.get("merge_commit_sha")
         if self.merged and not (isinstance(self.target, str) and self.target):
             raise PolicyError("the merged pull request has no merge commit")
-        return {"author": pr["user"]["login"], "head_sha": self.head,
-                "files": sorted(set(files)), "reviews": reviews, "merged": self.merged}
+        return {"author": pr["user"]["login"], "head_sha": self.head, "files": sorted(set(files)),
+                "removed": sorted(set(removed)), "reviews": reviews, "merged": self.merged}
 
     def publish(self, verdict: str, title: str, summary: str, gate: bool, name: str) -> str:
         """Post a check run; fall back to a PR comment if the token can't write checks."""
