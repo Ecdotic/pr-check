@@ -12,9 +12,10 @@ permissions:
   pull-requests: read
   checks: write
 
+# Advisory runs replace each other; the post-merge gate has its own group and is never cancelled.
 concurrency:
-  group: ecdotic-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ecdotic-${{ github.event.pull_request.number }}-${{ github.event.pull_request.merged && 'gate' || 'check' }}
+  cancel-in-progress: ${{ github.event.pull_request.merged != true }}
 
 jobs:
   check:

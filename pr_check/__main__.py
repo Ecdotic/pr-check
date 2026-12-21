@@ -40,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
         # Just before the rules are read, so links name the evaluated commit and repository and
         # slow GitHub API calls above don't use up the link budget.
         snap = snapshot(args.repo, os.environ.get("GITHUB_SERVER_URL", "https://github.com"))
-        result = evaluate(args.repo, event, action=args.action, today=args.today)
+        result = evaluate(args.repo, event, action=args.action, today=args.today,
+                          merged=event.get("merged") is True)
     except (OSError, KeyError, ValueError, PolicyError) as exc:  # never fall through to ALLOW
         result = Result("UNRESOLVED", [Finding("UNRESOLVED", "-", "Evidence", "-", "repo owner",
                                                f"can't read the pull request: {exc}")], "unknown", False)

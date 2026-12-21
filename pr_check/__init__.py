@@ -72,11 +72,15 @@ def matches(path: str, pattern: str, dirs: bool = True) -> bool:
     (`docs/api` owns `docs/api/x/y.md`), while `docs/*` owns only the files directly in docs/.
     `dirs=False` turns that off, for grants such as exceptions that must name exactly what they cover.
     """
-    pat = pattern.strip()
-    if "/" not in pat.rstrip("/"):  # a trailing slash doesn't anchor: `apps/` is any apps directory
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise PolicyError(f"empty path pattern: {pattern!r}")
+    pat = pattern
+    if dirs and "/" not in pat.rstrip("/"):  # a trailing slash doesn't anchor: `apps/` is any apps directory
         pat = "**/" + pat
     if pat.endswith("/"):
         pat += "**"
+    if not dirs and "/" not in pat:  # exceptions: a bare name still matches at any depth
+        pat = "**/" + pat
     regex = ""
     parts = pat.lstrip("/").split("/")
     for i, part in enumerate(parts):
@@ -158,7 +162,7 @@ def _codeowners_line(line: str) -> tuple[str, list[str]] | None:
     if not tokens:
         return None
     pattern, owners = tokens[0].replace("\\ ", " "), tokens[1:]
-    if pattern.startswith("!") or "[" in pattern or "]" in pattern or "***" in pattern:
+    if tokens[0].startswith("\\#") or pattern.startswith("!") or "[" in pattern or "]" in pattern or "***" in pattern:
         return None
     if not all(_OWNER.fullmatch(o) for o in owners):
         return None
@@ -169,6 +173,45 @@ def _globs(value, what: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(g, str) for g in value):
         raise PolicyError(f"{what} must be a list of path patterns")
     return value
+
+
+def _validate(policy: dict, node) -> None:
+    """Reject any malformed part of the policy before it is used, so nothing is silently skipped."""
+    keys = [k.value for k, _ in node.value] if isinstance(node, yaml.MappingNode) else []
+    if len(keys) != len(set(keys)):
+        raise PolicyError(f"a section appears twice in {POLICY}")
+    for team, people in (policy.get("teams") or {}).items() if isinstance(policy.get("teams") or {}, dict) else [(0, 0)]:
+        if not isinstance(people, list):
+            raise PolicyError("teams: must map each team to a list of people")
+        handle(team), [handle(p) for p in people]
+    agents = policy.get("agents") or []
+    if not isinstance(agents, list):
+        raise PolicyError("agents: must be a list")
+    [handle(a) for a in agents]
+    actions = policy.get("actions") or {}
+    if not isinstance(actions, dict):
+        raise PolicyError("actions: must map each action to a list of path patterns")
+    for name, globs in actions.items():
+        [matches("x", g) for g in _globs(globs, f"actions: {name}")]
+    if "rules" in policy:
+        rules = policy["rules"]
+        if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+            raise PolicyError("rules: must be a list of rules")
+        for rule in rules:
+            if not isinstance(rule.get("name"), str) or not rule["name"]:
+                raise PolicyError("every rule needs a name and a paths: list")
+            [matches("x", g) for g in _globs(rule.get("paths"), f"rule {rule['name']!r} paths:")]
+            if rule.get("owner") is not None:
+                handle(rule["owner"])
+    exceptions = policy.get("exceptions") or []
+    if not isinstance(exceptions, list) or not all(isinstance(e, dict) for e in exceptions):
+        raise PolicyError("exceptions: must be a list of exceptions")
+    for exc in exceptions:
+        if not isinstance(exc.get("rule"), str):
+            raise PolicyError("every exception needs the rule: it applies to")
+        [matches("x", g, dirs=False) for g in _globs(exc.get("paths"), "an exception's paths:")]
+        handle(exc.get("approved_by"))
+        date.fromisoformat(str(exc.get("expires")))
 
 
 @dataclass
@@ -202,6 +245,7 @@ class Repo:
             if unknown:
                 raise PolicyError(f"unknown policy keys: {sorted(unknown)}")
             # No rules declared: CODEOWNERS stays the rules; teams: and agents: still apply.
+            _validate(policy, yaml.compose(text, Loader=yaml.SafeLoader))
             repo = cls(root, policy, text, [], implicit="rules" not in policy)
             repo.sources[POLICY] = text
             repo.marks = _marks(yaml.compose(text, Loader=yaml.SafeLoader))
@@ -263,6 +307,10 @@ class Repo:
 
 # ---------- approvals ----------
 
+def _sha(value) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
 def approvals(event: dict, agents: set[str]) -> tuple[set[str], dict[str, str]]:
     """Valid approvers, plus a note for each approval that doesn't count and why.
 
@@ -284,7 +332,7 @@ def approvals(event: dict, agents: set[str]) -> tuple[set[str], dict[str, str]]:
             ignored[user] = "authors can't approve their own change"
         elif user in agents:
             ignored[user] = "a declared agent can't approve"
-        elif not (head and review.get("commit")):
+        elif not (_sha(head) and _sha(review.get("commit"))):
             ignored[user] = "the approval's commit can't be checked against the current one"
         elif review["commit"] != head:
             ignored[user] = f"approved an earlier commit ({review['commit'][:7]}), not the current one"
@@ -296,36 +344,55 @@ def approvals(event: dict, agents: set[str]) -> tuple[set[str], dict[str, str]]:
 # ---------- evaluation ----------
 
 def evaluate(root: str | Path, event: dict, *, action: str | None = None,
-             today: date | None = None) -> Result:
-    """Check one pull request. Any missing or malformed evidence yields UNRESOLVED."""
+             today: date | None = None, merged: bool = False) -> Result:
+    """Check one pull request. Any missing or malformed evidence yields UNRESOLVED.
+
+    `merged` means the rules were read after the pull request merged (the deploy gate), so they
+    include its own changes: any change to the rules files then needs review outside this check.
+    """
     author = str(event.get("author", "unknown"))
     try:
         repo = Repo.load(root)
-        result = _evaluate(repo, event, action, today or date.today())
+        result = _evaluate(repo, event, action, today or date.today(), merged)
         result.sources, result.citations = repo.sources, repo.citations
         return result
-    except (PolicyError, KeyError, TypeError, ValueError, yaml.YAMLError, OSError) as exc:
+    except (PolicyError, KeyError, TypeError, ValueError, AttributeError, yaml.YAMLError, OSError) as exc:
         f = Finding("UNRESOLVED", "-", "Evidence", POLICY, "repo owner", f"can't evaluate: {exc}")
         return Result("UNRESOLVED", [f], author, False)
 
 
 def _need(owners: list[str]) -> str:
-    return " or ".join(handle(o) for o in owners)
+    return " or ".join(o if _is_email(o) else handle(o) for o in owners)
+
+
+def _is_email(owner: str) -> bool:
+    return not owner.startswith("@") and "@" in owner
 
 
 def _owner_check(repo, path, rule, owners, where, valid, ignored, out):
+    """As on GitHub, an approval from any one listed owner satisfies the line. An owner whose
+    people can't be known (an undeclared team, an email) leaves the result UNRESOLVED only when no
+    verifiable owner approved."""
     eligible: set[str] = set()
+    unknown: list[tuple[str, str]] = []
     for owner in owners:
+        if _is_email(owner):
+            unknown.append((owner, f"{owner} is an email, which can't be matched to a GitHub account, "
+                                   "so no approval can be verified; list the person's @handle in CODEOWNERS"))
+            continue
         people = repo.members(owner)
         if people is None:
-            out.append(Finding("UNRESOLVED", path, rule, where, handle(owner),
-                               f"members of {handle(owner)} aren't declared in {POLICY} (teams:), "
-                               "so no approval can be verified"))
-            return
+            unknown.append((handle(owner), f"members of {handle(owner)} aren't declared in {POLICY} (teams:), "
+                                           "so no approval can be verified"))
+            continue
         eligible |= people
     signed = sorted(eligible & valid)
     if signed:
         out.append(Finding("ALLOW", path, rule, where, "-", "approved by " + ", ".join(signed)))
+        return
+    if unknown:
+        who, why = unknown[0]
+        out.append(Finding("UNRESOLVED", path, rule, where, who, why))
         return
     why = "no approval from a required owner on the current commit"
     notes = [f"{u}: {n}" for u, n in sorted(ignored.items())]
@@ -352,7 +419,7 @@ def _one_per_team(findings: list[Finding]) -> list[Finding]:
     return out
 
 
-def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Result:
+def _evaluate(repo: Repo, event: dict, action: str | None, today: date, merged: bool = False) -> Result:
     policy = repo.policy
     files = event["files"]
     if not isinstance(files, list) or not files:
@@ -385,6 +452,12 @@ def _evaluate(repo: Repo, event: dict, action: str | None, today: date) -> Resul
 
     for path in paths:
         # Changes to the rules themselves always need their owner: an agent can't rewrite its own gate.
+        if merged and (path == POLICY or path in CODEOWNERS_PATHS):
+            out.append(Finding("REQUIRE_REVIEW", path, "Changes to the rules (after merge)", repo.cite(path),
+                               repo.policy_owner(),
+                               "the rules read after merge include this change, so its approval can't be "
+                               "judged by them; have the rules' owner confirm it, then deploy"))
+            continue
         if path == POLICY or path in CODEOWNERS_PATHS:
             hit = repo.codeowner(path)
             if hit:

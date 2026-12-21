@@ -65,7 +65,7 @@ exceptions:
     expires: 2026-12-31
 ```
 
-The check posts a result on every pull request and review, and updates it when someone approves. After merge, `gate: "true"` fails the workflow before your deploy step unless the deploy files are Allowed. The workflow reads the rules from the newest commit of the base branch, so a pull request can't loosen its own check and rules added after it opened still apply. A merged pull request that changed the policy or CODEOWNERS fails the gate unless the rules' owner approved it.
+The check posts a result on every pull request and review, and updates it when someone approves. After merge, `gate: "true"` fails the workflow before your deploy step unless the deploy files are Allowed. The workflow reads the rules from the newest commit of the base branch, so a pull request can't loosen its own check and rules added after it opened still apply. After merge the rules include the pull request's own edits, so a merged pull request that changed the policy or CODEOWNERS always fails the gate: have the rules' owner confirm it, then deploy. On pull requests from forks, GitHub gives workflows a read-only token, so the result appears in the run's job summary instead of as a check on the pull request.
 
 ## Run locally
 

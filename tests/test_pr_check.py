@@ -597,16 +597,6 @@ def test_non_string_rule_names_stay_unresolved(repo, name):
     paths: ["scripts/deploy.sh"]
     owner: "@jo"
 """,
-    # a rules: section given twice (the last one applies)
-    """rules:
-  - name: Old
-    paths: ["scripts/deploy.sh"]
-    owner: "@sam"
-rules:
-  - name: Deploy
-    paths: ["scripts/deploy.sh"]
-    owner: "@jo"
-""",
 ])
 def test_ambiguous_yaml_citations_are_never_linked(checkout, policy):
     root, *_ = checkout
@@ -813,3 +803,94 @@ def test_the_deploy_gate_always_checks_changes_to_the_rules(repo):
     result = run(repo, event, action="deploy")
     assert result.verdict == "REQUIRE_REVIEW"
     assert any(f.path == ".ecdotic/policy.yml" and f.rule == "Changes to the rules" for f in result.findings)
+
+
+# ---------- second review of #96 ----------
+
+@pytest.mark.parametrize("change", ["add-higher", "rename-away", "team-swap"])
+def test_after_merge_a_rules_change_never_passes_the_gate(tmp_path, change):
+    # The gate reads the merged rules, which the change itself wrote; its approval can't be judged by them.
+    root = policy_repo(tmp_path, "* @sam\n.ecdotic/ @acme/rules\n",
+                       'teams:\n  "@acme/rules": ["@sam"]\nactions:\n  deploy: ["scripts/**"]\nrules: []\n')
+    files = {"add-higher": [".github/CODEOWNERS", "scripts/x.sh"],
+             "rename-away": ["CODEOWNERS", "old/CODEOWNERS", "scripts/x.sh"],
+             "team-swap": [".ecdotic/policy.yml", "scripts/x.sh"]}[change]
+    event = pr(files=files, reviews=[{"user": "sam", "state": "APPROVED", "commit": "h1"}])
+    result = evaluate(root, event, action="deploy", today=TODAY, merged=True)
+    assert result.verdict == "REQUIRE_REVIEW"
+
+
+@pytest.mark.parametrize("paths", ['[" "]', '["prod/"]', '[""]'])
+def test_an_exception_grants_no_more_than_it_names(tmp_path, paths):
+    root = policy_repo(tmp_path, "", 'rules:\n  - name: F\n    paths: ["config/**"]\n    forbid: true\n'
+                       f'exceptions:\n  - rule: F\n    paths: {paths}\n    approved_by: sam\n    expires: 2026-12-31\n')
+    for path in ("config/prod/x", "config/locked.yml"):
+        assert run(root, pr(files=[path], reviews=[])).verdict in ("BLOCK", "UNRESOLVED")
+
+
+@pytest.mark.parametrize("sha", [123, "  ", ""])
+def test_malformed_commit_ids_never_count(tmp_path, sha):
+    root = owners_only(tmp_path, "* @maya\n")
+    event = {"author": "jo", "head_sha": sha, "files": ["a.py"], "reviews": [{"user": "maya", "state": "APPROVED", "commit": sha}]}
+    assert run(root, event).verdict != "ALLOW"
+
+
+@pytest.mark.parametrize("policy", [
+    'actions:\n  deploy: ["scripts/**"]\nrules:\n  - name: R\n    paths: [42]\n',
+    'rules:\n  - name: F\n    paths: ["**"]\n    forbid: true\nrules: []\n',
+    'rules:\n  - name: R\n    paths: ["src/**"]\nexceptions:\n  - rule: R\n    paths: 42\n',
+    'rules:\n  - name: F\n    paths: ["**"]\n    forbid: true\nexceptions:\n  - just text\n',
+])
+def test_any_malformed_policy_part_is_unresolved(tmp_path, policy):
+    root = policy_repo(tmp_path, "* @maya\n", policy)
+    event = pr(files=["docs/a.md"])
+    assert run(root, event, action="deploy" if "actions" in policy else None).verdict == "UNRESOLVED"
+
+
+def test_backslash_hash_lines_are_skipped_and_escaped_trailing_spaces_kept(tmp_path):
+    root = owners_only(tmp_path, "* @maya\n\\#note @sam\n/release\\  @lee\n")
+    approved_by_sam = pr(files=["#note"], reviews=[{"user": "sam", "state": "APPROVED", "commit": "h1"}])
+    assert run(root, approved_by_sam).verdict == "REQUIRE_REVIEW"
+    assert run(root, pr(files=["release "], reviews=[])).findings[0].needs == "@lee"
+
+
+def test_an_email_owner_does_not_stop_another_listed_owner_approving(tmp_path):
+    root = owners_only(tmp_path, "*.go docs@example.com @maya\n*.rs docs@example.com\n")
+    assert run(root, pr(files=["a.go"])).verdict == "ALLOW"
+    assert run(root, pr(files=["a.rs"])).verdict == "UNRESOLVED"
+
+
+def test_a_section_given_twice_is_unresolved_not_the_last_one(checkout):
+    # YAML keeps the last copy, which could silently drop a freeze written in the first.
+    root, *_ = checkout
+    (root / ".ecdotic/policy.yml").write_text('rules:\n  - name: Old\n    paths: ["scripts/deploy.sh"]\n'
+                                              '    owner: "@sam"\nrules:\n  - name: Deploy\n'
+                                              '    paths: ["scripts/deploy.sh"]\n    owner: "@jo"\n')
+    assert run(root, pr(files=["scripts/deploy.sh"], reviews=[])).verdict == "UNRESOLVED"
+
+
+def test_cli_gate_after_merge_fails_on_a_rules_change(tmp_path):
+    event = json.loads((DEMO / "scenarios" / "1-approved-release.json").read_text())
+    event["files"] = event["files"] + [".ecdotic/policy.yml"]
+    event["reviews"] = event["reviews"] + [{"user": "sam", "state": "APPROVED", "commit": event["head_sha"]}]
+    path = tmp_path / "e.json"
+    path.write_text(json.dumps(event))
+    common = ["--repo", str(DEMO / "repo"), "--today", "2026-12-14", "--event", str(path), "--action", "deploy"]
+    assert main(common + ["--gate"]) == 0  # before merge the rules owner's approval is enough
+    event["merged"] = True
+    path.write_text(json.dumps(event))
+    common = ["--repo", str(DEMO / "repo"), "--today", "2026-12-14", "--event", str(path), "--action", "deploy"]
+    assert main(common + ["--gate"]) == 1
+
+
+def test_github_event_carries_the_merged_state(monkeypatch):
+    from pr_check.github import PullRequest
+    payload = {"pull_request": {"number": 7, "head": {"sha": "h1"}, "base": {"sha": "b1"}, "merged": True,
+                                "merge_commit_sha": "m1"}, "repository": {"full_name": "acme/x"}}
+    pr_obj = PullRequest(payload, "t")
+    api = {"/pulls/7/files?per_page=100&page=1": [{"filename": "a.py"}],
+           "/pulls/7/reviews?per_page=100&page=1": [],
+           "/pulls/7": {"head": {"sha": "h1"}, "base": {"sha": "b1"}, "changed_files": 1, "user": {"login": "jo"},
+                        "merged": True}}
+    monkeypatch.setattr(pr_obj, "_call", lambda path, body=None: api[path])
+    assert pr_obj.event()["merged"] is True

@@ -57,7 +57,7 @@ class PullRequest:
         if len(changes) != pr["changed_files"]:
             raise PolicyError("GitHub returned an incomplete file list")
         return {"author": pr["user"]["login"], "head_sha": self.head,
-                "files": sorted(set(files)), "reviews": reviews}
+                "files": sorted(set(files)), "reviews": reviews, "merged": pr.get("merged") is True}
 
     def publish(self, verdict: str, title: str, summary: str, gate: bool, name: str) -> str:
         """Post a check run; fall back to a PR comment if the token can't write checks."""
